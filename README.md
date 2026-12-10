@@ -315,7 +315,7 @@ its first word found on `JOB_PATH` only (the PATH the job runs with), run
 from `/` (my-ai, become its session user, refuses a folder that user cannot
 enter -- root's own, say). It says so with the command's rc, and is an error
 when the line does not go out -- never queued, since it is the proof that the
-path works. A program in a folder off `JOB_PATH` (`/LINKS/bin`) is named by
+path works. A program in a folder off `JOB_PATH` (a site's own bin) is named by
 its full path as `WATCH_SEND`'s first word.
 
 **diag events** -- Little Snitch's own messages (`littlesnitch log`).
@@ -415,7 +415,9 @@ see different ones.
 `my-little-snitch --run-tests [<FILTER>]` -- TAP, against a stub
 littlesnitch that keeps its model in a file and a stand-in codesign that
 says what signed each program, and a site file of its own; runs as any
-user, changes nothing real.
+user, changes nothing real. `private_terms` refuses, in the files this
+repository carries, any term listed in a `private-terms.local` beside the
+source (one a line, `#` a comment); without that file it skips.
 
 ## Learned
 

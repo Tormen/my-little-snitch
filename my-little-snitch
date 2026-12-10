@@ -2946,6 +2946,7 @@ class T:
     def __init__(self, folder: Path) -> None:
         self.dir = folder
         self.bad: List[str] = []
+        self.skipped = ""       # why the test could not run here
         self.extra = ""         # config lines every run of this test gets
         self.stub = folder / "littlesnitch"
         self.stub.write_text(STUB, encoding="utf-8")
@@ -2982,6 +2983,10 @@ class T:
     def check(self, ok: bool, what: str) -> None:
         if not ok:
             self.bad.append(what)
+
+    def skip(self, why: str) -> None:
+        """The test cannot run here: TAP's '# SKIP <why>' on its ok line."""
+        self.skipped = why
 
     def signed(self, path: str, ident: str, how: Signing, team: str = "") -> None:
         """What the stand-in codesign answers for the file PATH -- a file it
@@ -3854,7 +3859,7 @@ def t_test_send(t: T) -> None:
     never the session 'watcher', retired 2026-11-24 -- run from / -- my-ai,
     become the session user, refuses a folder that user cannot enter, as
     root's rollout steps run from) and says so with my-ai's rc; when my-ai
-    cannot take it -- refused, or not on JOB_PATH at all, as /LINKS/bin's was
+    cannot take it -- refused, or not on JOB_PATH at all, as a site bin's was
     not on one Mac -- it fails, and queues nothing. A WATCH_SEND that is no
     command is refused where it is read."""
     ai = t.dir / "ai" / "my-ai"
@@ -4191,6 +4196,41 @@ def t_errors_have_unique_codes(t: T) -> None:
         t.check(count == 1, f"error code {code} names {count} source lines")
 
 
+def private_terms_in(text: str, terms: List[str]) -> List[str]:
+    """Each line of TEXT holding one of TERMS, as 'line N: <the match>', case
+    ignored. A term that starts or ends with a letter or digit matches there
+    only as a whole word -- '_' and an escape's letter are no part of a word,
+    so 'hostq' finds 'hostq_data' and 'a\\nhostq', never 'hostqz'."""
+    alnum = r"[^\W_]"
+    start, end = rf"(?:(?<!{alnum})|(?<=\\[a-z]))", rf"(?!{alnum})"
+    listed = re.compile("|".join((start if re.match(alnum, x) else "") + re.escape(x)
+                                 + (end if re.search(alnum + "$", x) else "") for x in terms), re.IGNORECASE)
+    return [f"line {n}: {m.group(0)}" for n, ln in enumerate(text.split("\n"), 1) for m in [listed.search(ln)] if m]
+
+
+def t_private_terms(t: T) -> None:
+    """No term of the site's private list in a file the public repository
+    carries. The list is private-terms.local beside the source -- one term a
+    line, # a comment -- never published, since it names the terms; where it
+    is absent (a stranger's clone, an installed copy) the test skips. Between
+    the scrub of 2026-12-08 and 2026-12-09, new tests named a host and a LAN
+    address again, found only by a history check."""
+    t.check(private_terms_in("x\nseen on HostQ\nhostqz\nhostq_data\n\"a\\nhostq\"\nnhostq\nat 203.0.113.7\n"
+                             "at 203.0.113\n203.0.1134\n", ["hostq", "203.0.113"])
+            == ["line 2: HostQ", "line 4: hostq", "line 5: hostq", "line 7: 203.0.113", "line 8: 203.0.113"],
+            "ADVERSARIAL: another case and a glued '_' or escape found; a longer word or number holding the term not")
+    here = Path(os.path.realpath(__file__)).parent
+    listed = here / "private-terms.local"
+    if not listed.is_file():
+        t.skip(f"no {listed.name} beside the source (a stranger's clone or an installed copy)")
+        return
+    terms = [x.strip() for x in listed.read_text(encoding="utf-8").split("\n") if x.strip() and not x.strip().startswith("#")]
+    t.check(terms != [], f"{listed} names no term")
+    for name in ("my-little-snitch", "README.md", "LICENSE", "pyrightconfig.json", ".gitignore"):
+        hits = private_terms_in((here / name).read_text(encoding="utf-8"), terms) if terms else []
+        t.check(hits == [], f"{name} holds a private term: {hits}")
+
+
 def t_refusals(t: T) -> None:
     global _geteuid
     _geteuid = lambda: 501
@@ -4378,7 +4418,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
     t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_test_send, t_install_watch, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
-    t_errors_have_unique_codes, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
+    t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
 ]
 
 
@@ -4410,7 +4450,8 @@ def run_tests(name_filter: str) -> int:
                 _geteuid, _completion_on, _codesign, _site_conf = real_euid, True, real_codesign, real_site
                 os.chdir(home)
                 OUT.__init__()
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}{' # SKIP ' + t.skipped if t.skipped else ''}",
+              flush=True)
         for b in t.bad:
             print(f"#   {b}")
         bad += bool(t.bad)
