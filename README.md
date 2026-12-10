@@ -67,8 +67,8 @@ identity, as Little Snitch's alert writes it: an Apple one
 version, among them. Any other -- unsigned, or ad-hoc signed as Homebrew's own
 builds are -- is its path; a Homebrew program gets `*`
 for its version folder, as Little Snitch's own alert writes it -- and a
-Python is its `Python.app`, which is what connects. Either way the rule
-survives upgrades:
+Python is its `Python.app`, which is what connects. A signed program's rule
+survives upgrades; a path rule needs `upgrade go` after one (below):
 
     my-little-snitch allow /opt/homebrew/bin/python3 api.example.org
      >>> process: /opt/homebrew/Cellar/python@3.15/*/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python
@@ -86,6 +86,13 @@ developers, 2026-10). A `*` anywhere else -- `python@*`, `Versions/*` -- is
 stored by `restore-model` and never matches, so my-little-snitch refuses it.
 A new minor version (`python@3.16`) is another program: `upgrade go` carries
 the rules over.
+
+Little Snitch applies a rule naming a program by its path only to the file it
+pinned when it first saw the program run: by its checksum (`fileHash`) or by
+its code directory hash (`cdHash256`). After an upgrade the new file matches
+the rule no more, so its connections are denied as `#unknown`, with no alert
+on a machine nobody watches. `upgrade go` drops such a stale pin, and Little
+Snitch pins the new file at its next run, as it did after `allow`.
 
 REMOTE is a domain (and its hosts), a host with `--host`, addresses with
 `--address` -- one, a pattern (`203.0.113.*`) or a list (`a, b`, as
@@ -116,7 +123,7 @@ builds are -- is "Terminal via Python" when a terminal runs it (iTerm, Claude
 Code's `claude`, any app), and Little Snitch does not apply the program's own
 rule to that: it has no code signature. So `allow` and `deny` write, beside
 such a program's rule, the same rule for any process via the program, which
-Little Snitch does apply there (my-mail's terminal run on server, 2026-11-15).
+Little Snitch does apply there (my-mail's terminal run, 2026-11-15).
 It lets through nothing the program's own rule does not. A signed program,
 `any`, a script and a rule with `--via` get none. A rule already there
 without its twin gets the twin, so a tool's `--install` run again adds what
@@ -167,18 +174,24 @@ A deny kept is recorded by its ID in `BACKUP_DIR/kept` and is no longer
 marked `blocks?`; an edited rule has a new ID and is asked about again.
 Without a terminal, or without `go`, the `blocks?` denies are shown and left.
 
-**upgrade** -- the rules the newest Homebrew version of a formula lacks that
-the version just before it has: exactly the rules `list` names under "is
-installed". Each is the old rule with the new program, Little Snitch's
-counters left out -- a deny stays a deny, a rule `allow` cannot write is
-carried too, and one the old version holds twice is added once. Older
-versions' rules are left as they are. Run it after `brew upgrade` (my-system-update does):
+**upgrade** -- two things a brew upgrade leaves behind. The rules the newest
+Homebrew version of a formula lacks that the version just before it has:
+exactly the rules `list` names under "is installed". Each is the old rule
+with the new program, Little Snitch's counters left out -- a deny stays a
+deny, a rule `allow` cannot write is carried too, and one the old version
+holds twice is added once. Older versions' rules are left as they are. And
+the stale pins (above): each pin of an installed file whose file has another
+identity now. A type of pin counts only while at least one of its pins
+matches its file; otherwise its stale pins are named and left. Run it after
+`brew upgrade` (my-system-update does):
 
     my-little-snitch upgrade go
      >>> python@3.16 is installed; 2 rule(s) only for python@3.15
     a41c07	/opt/homebrew/Cellar/python@3.16/*/.../Python  allow  pypi.org  tcp/443  alice
     ...
-     >>> added 2 rule(s)  [rules 812 -> 814]
+    stale pin	/opt/homebrew/Cellar/syncthing/*/bin/syncthing  fileHash b1fa3e0, the file now 4275bd7
+     >>> 1 stale pin(s): a path rule matches only the file Little Snitch pinned  [pins matching their file: cdHash256 9, fileHash 14]
+     >>> added 2 rule(s)  [rules 812 -> 814]; dropped 1 stale pin(s): Little Snitch pins the file there at its next run
 
 **log** -- the connections Little Snitch counted (`littlesnitch log-traffic`):
 local time, in/out, program (and `(parent ...)`, when the log names the program
@@ -193,7 +206,7 @@ match ignores case, as macOS's file system does: `log python` finds the
 `Python` of a Python.app.
 `--denied`: only lines with a denial. `-V` adds the full path and the uid.
 
-`--since` reaches as far back as Little Snitch keeps the log: on server, 14
+`--since` reaches as far back as Little Snitch keeps the log: on one Mac, 14
 months (back to 2025-08-13 on 2026-10-28, 3 million lines).
 
     my-little-snitch log aria2c --since 1d --denied
@@ -201,15 +214,20 @@ months (back to 2025-08-13 on 2026-10-28, 3 million lines).
 **watch** -- what Little Snitch denied since the last run that no deny rule
 asked for, for the jobs nobody is watching. It reads the traffic history from
 the last run on and the rules. A connection counts when Little Snitch denied
-it and no live deny rule covers its program (or the app it runs for), remote,
+it and no deny rule covers its program (or the app it runs for), remote,
 port, protocol, owner and direction: an alert answered Deny, or Little Snitch
 denying by itself -- a program that needs a rule from the tool that owns it.
-A deny you set on purpose is never reported.
+A deny you set on purpose is never reported, even when it was removed before
+the watch ran: a deny in a change's backup dated at or after the denial
+counts as a live one does (a probe that denies, connects and removes the deny
+within seconds).
 
-- **Where it reports:** run by the job, one line per connection, sent to
-  the my-ai session `WATCH_TO` (default `watcher`) by `my-ai send --as "app
-  my-little-snitch"` -- once, then again every `WATCH_REPEAT` (default `1d`)
-  while it keeps happening. send puts it in the session's inbox, delivered
+- **Where it reports:** run by the job, one line per connection, sent by the
+  command `WATCH_SEND`, the line added as its last word (default `my-ai send
+  py/my-little-snitch --type bugfix --as 'app my-little-snitch'`: this tool's
+  own session, which finds the tool that should have written the rule) --
+  once, then again every `WATCH_REPEAT` (default `1d`) while it keeps
+  happening. send puts it in the session's inbox, delivered
   when the session is idle; run by root, my-ai becomes its session user
   itself:
 
@@ -219,17 +237,15 @@ A deny you set on purpose is never reported.
 - **A message my-ai cannot take now waits:** while the session host cannot
   be reached (my-ai's rc is not 0) it is queued, retried on every run, oldest
   first, and delivered with its time: `(queued 15:41, sent 15:47 [6 retries])`.
+  A time in a line names its date when it is not the day the line is sent:
+  `(..., 1 denied, 2026-12-08 17:42:48) ... (queued 2026-12-08 17:43, sent 18:06 [0 retries])`.
 - **What it cannot watch, it reports too,** by the same path and as often:
   Little Snitch cannot be read, or it kept no traffic at all for
   `WATCH_SILENT` (default `1d`) -- any Mac moves traffic every minute, so an
   empty history means Little Snitch keeps none, and the watch sees nothing.
-- **A connection held at an alert is not seen:** while Little Snitch holds
-  it, it is not in the traffic history or Little Snitch's own log, and a
-  cancelled alert leaves no row. Only a later Deny shows. The macOS log does
-  show the alert, but only at Debug level, which macOS does not store: a
-  `log stream --level debug` running at that moment sees Little Snitch Agent
-  look up the held program by its pid (`_LSCopyMatchingApplications(...
-  "pid"=<pid>)`) and build its "Connection alert" (server, 2026-11-15).
+- **A connection held at an alert is not seen here:** while Little Snitch
+  holds it, it is not in the traffic history or Little Snitch's own log, and
+  a cancelled alert leaves no row. `held` sees it.
 - **At a terminal** it prints what it would send, sends nothing and keeps no
   state, so the job's next run still sees it all.
 - Its state -- where the last run's read ended, what it sent, the queue --
@@ -238,9 +254,37 @@ A deny you set on purpose is never reported.
   fix stays with the tool that owns the program, whose `--install` writes
   the rule.
 
-**--install [go]** -- the watch job. The plain run checks each part and shows
+**held** -- each connection Little Snitch holds at an alert, while the alert
+waits: the one thing `watch` cannot see. The alert shows in the macOS log
+only at Debug level, which macOS does not store, so `held` keeps one `log
+stream --level debug` on Little Snitch Agent running (`APPLE_LOG`, default
+`/usr/bin/log`), as root. When an alert
+opens, the Agent looks the held program up by its pid
+(`_LSCopyMatchingApplications(... "pid"=<pid>)`) and, 0.1 to 0.5 s later,
+shows the alert's panel (`LSAEventForwardingPanel`, `LSAConnectionAlertPanel`).
+`held` names the program by that pid, its connections by `lsof` (`LSOF`,
+default `/usr/sbin/lsof`) and, run by the job, sends it once by `WATCH_SEND`
+-- the same path, queue and lock as `watch`:
+
+    my-little-snitch@server: HELD curl (pid 76165) at an alert since 13:16:38 -- out tcp 104.20.26.136:443 -- needs a rule from the tool that owns it
+
+- **Only a lookup an alert's panel follows** within 2 s counts: the Agent
+  looks other programs up too, and those are no alert.
+- **A connection** is `out` or `in`, its protocol and the remote address and
+  port: Little Snitch holds it after the handshake, so `lsof` sees it
+  established. `in` is a connection on a port the program listens on --
+  derived, not yet seen at an incoming alert. `no connection seen by lsof`
+  when there is none.
+- A program gone by the time it is looked up is `?`; the same pid and
+  program is sent once while the stream runs.
+- **When the stream ends** `held` fails (ERROR 00073, with `log`'s last
+  line) and sends `cannot watch alerts -- <why>`, once per `WATCH_REPEAT`;
+  launchd starts it again, at most once per `WATCH_INTERVAL`.
+- **At a terminal** it prints the lines and sends nothing.
+
+**--install [go]** -- the two jobs. The plain run checks each part and shows
 it `[ ok ]` or `[FIX]`; `go` fixes them, and a second `go` finds nothing.
-The job carries, after its DOCTYPE, the owner comment my-rollout reads
+Each job carries, after its DOCTYPE, the owner comment my-rollout reads
 (`<!-- installed by my-little-snitch install (root) on <host>, ...: generated,
 build <id> -->`); a job without it is rewritten, not reloaded:
 
@@ -248,6 +292,9 @@ build <id> -->`); a job without it is rewritten, not reloaded:
   it was called (the farm's link), every `WATCH_INTERVAL` seconds (default
   60), with `JOB_PATH` (launchd's own PATH would find Apple's python3), its
   output into `WATCH_LOG`;
+- the LaunchDaemon `<LAUNCHD_PREFIX>_held`: `my-little-snitch -Q held`, kept
+  running (started again at most once per `WATCH_INTERVAL`), with the same
+  `JOB_PATH` and `WATCH_LOG`;
 - `BACKUP_DIR` and the folder of `WATCH_LOG`;
 - the Little Snitch rule for the watch's messages where they leave the
   machine: with `WATCH_SSH_HOST` set (my-ai's session host, seen from here),
@@ -257,17 +304,19 @@ build <id> -->`); a job without it is rewritten, not reloaded:
   the session host itself) it uses no network: no rule.
 
       # my-little-snitch --install
-      [FIX] job eu.example.my-little-snitch_watch: not installed (every 60 s, as root)
+      [ ok ] job eu.example.my-little-snitch_watch: every 60 s, as root
+      [FIX] job eu.example.my-little-snitch_held: not installed (kept running, as root)
       [ ok ] state and log directories: /var/db/root/my-little-snitch, /var/log/root
       [FIX] rule: /opt/homebrew/Cellar/python@3.15/*/.../Python via APPLE/com.apple.ssh  allow  203.0.113.252  tcp/22  anyone (the watch's messages go by ssh to 203.0.113.252)
        >>> 2 to fix: my-little-snitch --install go
 
-**--test-send** -- ONE test line to `WATCH_TO` by exactly the watch's path:
-`MY_AI`, found on `JOB_PATH` only (the PATH the job runs with), then `my-ai
-send`, run from `/` (my-ai, become its session user, refuses a folder that
-user cannot enter -- root's own, say). It says so with my-ai's rc, and is an error when the line does not go
-out -- never queued, since it is the proof that the path works. A tool in a
-folder off `JOB_PATH` (`/LINKS/bin`) is named by its full path in `MY_AI`.
+**--test-send** -- ONE test line by exactly the watch's path: `WATCH_SEND`,
+its first word found on `JOB_PATH` only (the PATH the job runs with), run
+from `/` (my-ai, become its session user, refuses a folder that user cannot
+enter -- root's own, say). It says so with the command's rc, and is an error
+when the line does not go out -- never queued, since it is the proof that the
+path works. A program in a folder off `JOB_PATH` (`/LINKS/bin`) is named by
+its full path as `WATCH_SEND`'s first word.
 
 **diag events** -- Little Snitch's own messages (`littlesnitch log`).
 
@@ -336,8 +385,8 @@ version folder as `*`); `log` shows and matches them as paths.
 
 `my-little-snitch --create-config` prints it: `LITTLESNITCH`, `BACKUP_DIR`
 (default `$DATA_BASE_DIR/<user>/my-little-snitch`), `BACKUP_KEEP`, `OWNER_DEFAULT`,
-`PROGRAM_PATH`; for `watch` `WATCH_TO`, `WATCH_REPEAT`, `WATCH_SILENT`,
-`MY_AI`, `WATCH_SSH_HOST`; for `--install` `LAUNCHD_PREFIX`,
+`PROGRAM_PATH`; for `watch` `WATCH_SEND`, `WATCH_REPEAT`, `WATCH_SILENT`,
+`WATCH_SSH_HOST`; for `held` `APPLE_LOG`, `LSOF`; for `--install` `LAUNCHD_PREFIX`,
 `LAUNCHD_DAEMON_DIR`, `LAUNCHCTL`, `WATCH_INTERVAL`, `JOB_PATH`, `WATCH_LOG`
 (default `$LOG_BASE_DIR/<user>/my-little-snitch.log`); `QUIET`/`VRB`/`DBG`.
 A value that differs per machine (`WATCH_SSH_HOST`: empty on the session
@@ -367,3 +416,66 @@ see different ones.
 littlesnitch that keeps its model in a file and a stand-in codesign that
 says what signed each program, and a site file of its own; runs as any
 user, changes nothing real.
+
+## Learned
+
+### 2026-12-09 14:43  #FROM:`lsof -a -n -P -p <pid> -i` on one Mac, a program held at a provoked alert, a look step's log @5f3c57b18
+
+While the alert waited, the held program's socket was ESTABLISHED, not
+SYN_SENT: Little Snitch holds a connection after the TCP handshake. lsof named
+it alike at 3 s and at 15 s, `TCP <local>:63742->104.20.26.136:443
+(ESTABLISHED)`. Two programs at no alert (syncthing, Little Snitch Agent)
+listed no internet socket.
+
+### 2026-12-09 14:36  #FROM:`log stream --level debug` across one provoked alert, Little Snitch 6.6 (look step 143146's log @96dc5b155)
+
+One unattended alert (one Mac, 2026-12-09 14:33:26-14:34:06: a never-seen copy of curl to example.org:443, held
+20 s, then killed), under `log stream --level debug` on `process == "Little Snitch Agent"`, 3189 lines:
+
+- 14:33:37.064 the Agent's pid lookup, naming the held pid -- the one pid lookup in the 40 s;
+- 14:33:37.542 `LSAEventForwardingPanel` (Error) and `LSAConnectionAlertPanel ... ordered front` (Info);
+- no line from Little Snitch's own subsystem; no line names the connection's direction, remote or port, and
+  most values are `<private>`. The stream cannot name the held connection.
+
+### 2026-12-09 06:20  #FROM:`littlesnitch export-model` on one Mac (Little Snitch 6.6), a look step's log @3f98eeb37
+
+The model holds, beside `rules`, a table of pins: `"path.<...>"` or
+`"script.<...>"` -> `{"codeIdentifier": <hex>, "type": "fileHash" | "cdHash256"}`
+(a 64-hex `fileHash`, a 40-hex `cdHash256`), and the reverse,
+`"SHA256/<hex>"` -> the same process. The two tables' own names were not
+seen. A rule `allow` wrote through `restore-model` without a pin was pinned
+by Little Snitch at the program's first run. After `brew upgrade syncthing`
+the rule's pin (`fileHash b1fa3e0`) no longer matched the new file (its
+SHA-256 `4275bd7`), and every incoming connection to it was logged as
+`#unknown`, denied.
+
+### 2026-11-28 16:07  #FROM:`log stream --level debug` for an hour with no alert (the run's log @40df4397f)
+
+An hour with no alert (one Mac, 2026-11-16 from 18:01, 3603 s), under one
+`log stream --level debug` on `process == "Little Snitch Agent"`:
+
+- 37687 lines (7.2 MB): none a pid lookup (`"pid"=`), none an
+  `LSAEventForwardingPanel` line; `log show` over the same hour found no
+  stored panel line either.
+- Cost: `log stream` 1.4 s CPU and 2896 KB resident; the Agent +17.7 s CPU
+  and logd +10.2 s, both including what they use with no stream running
+  (not measured apart).
+
+### 2026-11-28 16:07  #FROM:`log stream --level debug` across one provoked alert (the run's log @9febae796)
+
+One alert, provoked and cancelled (one Mac, 2026-11-16 13:15-13:17, 100 s: a
+never-seen copy of curl, started 13:16:38 and held), under the same stream:
+
+- the 60 s before the program started: no catch;
+- 13:16:38.972 the Agent's pid lookup, at Debug level, naming pid 76165
+  while the program still ran;
+- 13:16:39.105 the `LSAEventForwardingPanel` line, at Error level; `log
+  show` found it stored afterwards (13:16:39.101). It names no program.
+- Cost: `log stream` 0.1 s CPU and 3248 KB resident; the Agent +0.8 s CPU,
+  logd +0.3 s; 1616 lines.
+
+What follows: both signs came with the one alert seen and with nothing else
+in an hour, so either can carry a watch for held connections -- the pid
+lookup only for a stream running at that moment, the panel line for a later
+`log show` too. One alert is the whole sample: that EVERY alert writes them
+is not proven.

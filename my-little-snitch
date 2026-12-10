@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import ctypes
 import datetime
+import fcntl
 import fnmatch
 import ipaddress
 import glob
@@ -37,12 +39,13 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Dict, Final, Generator, List, Literal, NoReturn, Optional, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Mapping, Final, Generator, List, Literal, NoReturn, Optional, Sequence, Set, Tuple, cast
 
 SCRIPT_NAME: Final = "my-little-snitch"
-SCRIPT_VERSION: Final = "1.0"
+SCRIPT_VERSION: Final = "1.5"
 SCRIPT_COMMIT: Final = "unstamped"
 REPOSITORY: Final = "Tormen/my-little-snitch"      # whose tags --version may read as releases
 
@@ -130,21 +133,26 @@ OWNER_DEFAULT=""
 ## where 'allow aria2c' looks for a bare program name, after $PATH
 PROGRAM_PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin"
 
-## watch: the my-ai session it sends each new denied connection to; how
-## often one still denied is sent again; how long the traffic history may
-## stay empty before it says it cannot watch (a number and s, m, h or d)
-WATCH_TO="watcher"
+## watch: the command it sends each new denied connection by, the line added
+## as its last word -- its first word a path, or a name found on JOB_PATH;
+## how often one still denied is sent again; how long the traffic history
+## may stay empty before it says it cannot watch (a number and s, m, h or d)
+WATCH_SEND="my-ai send py/my-little-snitch --type bugfix --as 'app my-little-snitch'"
 WATCH_REPEAT="1d"
 WATCH_SILENT="1d"
-## my-ai, which sends them (my-ai send): a path, or a name found on JOB_PATH
-MY_AI="my-ai"
 ## the host my-ai reaches by ssh from this machine (my-ai's SESSION_HOST),
 ## a host name or an address; "" where my-ai stays on this machine
 WATCH_SSH_HOST=""
 
+## held: macOS's log command, whose stream of Little Snitch Agent's messages
+## it reads, and lsof, which names a held program's connections
+APPLE_LOG="/usr/bin/log"
+LSOF="/usr/sbin/lsof"
+
 ## --install: the watch job -- its launchd label is LAUNCHD_PREFIX_watch, it
-## runs every WATCH_INTERVAL seconds with JOB_PATH (launchd's own PATH would
-## find Apple's python3), its stderr into WATCH_LOG
+## runs every WATCH_INTERVAL seconds -- and the held job, LAUNCHD_PREFIX_held,
+## kept running; both with JOB_PATH (launchd's own PATH would find Apple's
+## python3), their stderr into WATCH_LOG
 LAUNCHD_PREFIX="org.example.my-little-snitch"
 LAUNCHD_DAEMON_DIR="/Library/LaunchDaemons"
 LAUNCHCTL="launchctl"
@@ -169,11 +177,12 @@ class Settings:
     backup_keep: int
     owner_default: str
     program_path: Tuple[str, ...]
-    watch_to: str
+    watch_send: Tuple[str, ...]     # the command's words, never empty
     watch_repeat: int           # seconds
     watch_silent: int           # seconds
-    my_ai: str
     watch_ssh_host: str
+    apple_log: str
+    lsof: str
     launchd_prefix: str
     launchd_daemon_dir: Path
     launchctl: str
@@ -369,6 +378,18 @@ def count_of(value: str, key: str, where: str) -> int:
     return int(value)
 
 
+def command_of(value: str, key: str, where: str) -> Tuple[str, ...]:
+    """VALUE as a command's words, split as the shell would (its quotes kept
+    together); nothing to run is no command."""
+    try:
+        words = tuple(shlex.split(value))
+    except ValueError as e:
+        err("00074", f"{where}: {key}=\"{value}\" -- {e}: a command, its words quoted as in a shell")
+    if not words:
+        err("00075", f"{where}: {key} is empty -- the command each line is sent by")
+    return words
+
+
 def load_settings(override: Optional[str]) -> Settings:
     """The config: the defaults, then <FILE>.GLOBAL, then <FILE> on top."""
     phase("reading the config")
@@ -403,9 +424,10 @@ def load_settings(override: Optional[str]) -> Settings:
         backup_keep=count_of(names["BACKUP_KEEP"], "BACKUP_KEEP", where),
         owner_default=names["OWNER_DEFAULT"],
         program_path=tuple(d for d in names["PROGRAM_PATH"].split(":") if d),
-        watch_to=names["WATCH_TO"], watch_repeat=seconds_of(names["WATCH_REPEAT"], "WATCH_REPEAT", where),
-        watch_silent=seconds_of(names["WATCH_SILENT"], "WATCH_SILENT", where), my_ai=names["MY_AI"],
-        watch_ssh_host=names["WATCH_SSH_HOST"], launchd_prefix=names["LAUNCHD_PREFIX"],
+        watch_send=command_of(names["WATCH_SEND"], "WATCH_SEND", where),
+        watch_repeat=seconds_of(names["WATCH_REPEAT"], "WATCH_REPEAT", where),
+        watch_silent=seconds_of(names["WATCH_SILENT"], "WATCH_SILENT", where),
+        watch_ssh_host=names["WATCH_SSH_HOST"], apple_log=names["APPLE_LOG"], lsof=names["LSOF"], launchd_prefix=names["LAUNCHD_PREFIX"],
         launchd_daemon_dir=Path(names["LAUNCHD_DAEMON_DIR"]), launchctl=names["LAUNCHCTL"],
         watch_interval=seconds_of(names["WATCH_INTERVAL"] + "s", "WATCH_INTERVAL", where),
         job_path=names["JOB_PATH"], watch_log=Path(names["WATCH_LOG"]),
@@ -748,11 +770,12 @@ def moved_rules(before: List[Rule], again: List[Rule]) -> List[str]:
 
 
 def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect: Callable[[List[Rule]], List[str]],
-                 roundtrip: bool = False) -> Path:
-    """Export (the backup), change a copy, export again and refuse if a rule
-    moved meanwhile, restore, export and check the change is all that
-    changed. NOT atomic: a rule Little Snitch makes during the restore call
-    itself is lost -- the backup is the remedy. Returns the backup."""
+                 roundtrip: bool = False, unpin: Sequence[Pin] = ()) -> Path:
+    """Export (the backup), change a copy -- its rules, and the pins UNPIN
+    dropped -- export again and refuse if a rule moved meanwhile, restore,
+    export and check the change is all that changed. NOT atomic: a rule
+    Little Snitch makes during the restore call itself is lost -- the
+    backup is the remedy. Returns the backup."""
     prepare_dir(s)
     if not roundtrip and not (s.backup_dir / ROUNDTRIP_OK).is_file():
         err("00027", f"no change before '{SCRIPT_NAME} diag roundtrip go' has passed on this machine: "
@@ -767,6 +790,7 @@ def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect
         before = rules_of(model)
         after = change([dict(r) for r in before])
         model["rules"] = after
+        drop_pins(model, unpin)
         new = s.backup_dir / f".{SCRIPT_NAME}.{os.getpid()}.new.json"
         check = s.backup_dir / f".{SCRIPT_NAME}.{os.getpid()}.check.json"
         try:
@@ -780,8 +804,10 @@ def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect
             phase("restoring the changed rules")
             littlesnitch(s, "restore-model", "-t", str(new))
             phase("exporting once more, to check the change")
-            now = rules_of(export_model(s, check))
-            wrong = expect(now)
+            again = export_model(s, check)
+            now = rules_of(again)
+            wrong = expect(now) + [f"still pinned {show_program(p.process)} {p.kind} {p.ident[:7]}"
+                                   for p in unpin if p in pins_of(again)]
             if wrong:
                 err("00029", "after the restore the rules are not what was asked: " + "; ".join(wrong[:5])
                              + f" -- the rules before are in {backup}; as root: "
@@ -1038,15 +1064,19 @@ def blocks_of(rules: List[Rule], kept: Set[str]) -> Dict[str, Block]:
 
 # --- 5. commands -------------------------------------------------------------
 
-def load_rules(s: Settings) -> List[Rule]:
+def load_model(s: Settings) -> Dict[str, object]:
     prepare_dir(s)
     phase("exporting the rules")
     tmp = s.backup_dir / f".{SCRIPT_NAME}.{os.getpid()}.list.json"
     try:
-        return rules_of(export_model(s, tmp))
+        return export_model(s, tmp)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
+
+
+def load_rules(s: Settings) -> List[Rule]:
+    return rules_of(load_model(s))
 
 
 def version_key(v: str) -> Tuple[int, ...]:
@@ -1059,7 +1089,7 @@ def lagging(rules: List[Rule], shown: List[Rule]) -> Dict[Tuple[str, str], List[
     rules of the version just before it (python@3.15), in the same Cellar:
     a rule left only on an older one (3.12) was not carried before either,
     and carrying it now would widen what the new version may reach unasked
-    (server, 2026-11-14: a 3.11 rule for any host offered to 3.12, 3.13 and
+    (seen 2026-11-14: a 3.11 rule for any host offered to 3.12, 3.13 and
     3.14). Keyed by (old, new), each with its twin and the twin's program path."""
     have = {rule_meaning(r) for r in rules}
     found: Dict[Tuple[str, str], List[Tuple[Rule, str]]] = {}
@@ -1331,7 +1361,7 @@ def terminal_twin(r: Rule, a: RuleArgs, path: str) -> Optional[Rule]:
     builds are. Run from a terminal (or any other app), its connection is
     '<app> via <program>', and Little Snitch does not apply the program's
     own rule to it, the program having no code signature; this twin it
-    does apply (my-mail's terminal run on server, 2026-11-15). It lets through
+    does apply (my-mail's terminal run, 2026-11-15). It lets through
     nothing the program's own rule does not: any script the program runs is
     already admitted. None for a signed program, any process, a script (it
     is run by its interpreter, not via it), or a rule with --via (its
@@ -1520,17 +1550,113 @@ def cmd_cleanup(s: Settings, args: Sequence[str]) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class Pin:
+    """Little Snitch's record of the file a path or script process was when
+    it first saw it run: a rule names the program by its path, and matches
+    only while the file there still has this identity. Little Snitch keeps
+    it in a table whose entries are {codeIdentifier, type}, and the reverse
+    -- "<KIND>/<identifier>": the process -- in another; the export names
+    neither table, so both are found by their entries."""
+
+    process: str        # the rule's process: path.<...> or script.<...>
+    ident: str          # codeIdentifier
+    kind: str           # its type: fileHash, cdHash256
+
+
+def pins_of(model: Dict[str, object]) -> List[Pin]:
+    pins: List[Pin] = []
+    for table in model.values():
+        if isinstance(table, dict):
+            for process, v in cast(Dict[str, object], table).items():
+                if isinstance(v, dict) and "codeIdentifier" in v and "type" in v:
+                    e = cast(Dict[str, object], v)
+                    pins.append(Pin(process, str(e["codeIdentifier"]), str(e["type"])))
+    return pins
+
+
+def drop_pins(model: Dict[str, object], gone: Sequence[Pin]) -> None:
+    """Removes the pins GONE from the model, both tables, as before Little
+    Snitch first saw the program: it pins the file there at its next run."""
+    for table in model.values():
+        if isinstance(table, dict):
+            t = cast(Dict[str, object], table)
+            for p in gone:
+                if p.process in t and isinstance(t[p.process], dict):
+                    del t[p.process]
+                for k in [k for k, v in t.items() if v == p.process and k.endswith("/" + p.ident)]:
+                    del t[k]
+
+
+def _file_hash(path: str) -> Optional[str]:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _cd_hash(path: str) -> Optional[str]:
+    try:
+        cs = subprocess.run([_codesign, "-dvvv", path], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, timeout=10).stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^CDHash=([0-9a-f]+)$", cs, re.M)
+    return m.group(1) if m else None
+
+
+# a pin's type -> the identity a file has now, as Little Snitch writes it
+FILE_IDENTITY: Final[Dict[str, Callable[[str], Optional[str]]]] = {"fileHash": _file_hash, "cdHash256": _cd_hash}
+
+
+@dataclass(frozen=True)
+class PinCheck:
+    """The pins whose program's file no longer has the pinned identity (a
+    brew upgrade, an edited script), and the raw counts beside it."""
+
+    stale: Tuple[Tuple[Pin, str], ...]       # the pin, the identity its file has now
+    matched: Counter[str]                    # per type: pins whose file still has it
+    unproven: Tuple[Pin, ...]                # stale by a type no other pin matched: left
+
+
+def check_pins(model: Dict[str, object]) -> PinCheck:
+    """Each pin of an installed file against that file now. A type counts
+    as understood only when at least one of its pins matches its file: a
+    stale pin of a type nothing matches says more about this reading of
+    the type than about the file, so it is listed and left."""
+    matched: Counter[str] = Counter()
+    differ: List[Tuple[Pin, str]] = []
+    for p in pins_of(model):
+        now_of = FILE_IDENTITY.get(p.kind)
+        paths = program_paths({"process": p.process})
+        files = [f for path in paths for f in (glob.glob(path) if "*" in path else [path]) if os.path.isfile(f)]
+        if now_of is None or not files:
+            continue
+        nows = [now_of(f) for f in files]
+        if p.ident in nows:
+            matched[p.kind] += 1
+        elif all(n is not None for n in nows):
+            differ.append((p, str(nows[-1])))
+    return PinCheck(tuple((p, n) for p, n in differ if matched[p.kind]), matched,
+                    tuple(p for p, _ in differ if not matched[p.kind]))
+
+
 def cmd_upgrade(s: Settings, args: Sequence[str]) -> int:
-    """The rules the newest Homebrew version of a formula lacks that the
-    version just before it has (python@3.16 beside rules for python@3.15
-    only) -- exactly what list's lag lines name (lagging) -- each the old
-    rule with the new program, Little Snitch's counters left out. Little
-    Snitch takes a new minor version for another program, so after a brew
-    upgrade its connections would wait at alerts. Shows them; with go, adds
-    them. A rule the old version holds twice is added once."""
+    """Two things a brew upgrade leaves behind. The rules the newest
+    Homebrew version of a formula lacks that the version just before it has
+    (python@3.16 beside rules for python@3.15 only) -- exactly what list's
+    lag lines name (lagging) -- each the old rule with the new program,
+    Little Snitch's counters left out: Little Snitch takes a new minor
+    version for another program. And the pins whose file changed (check_pins):
+    Little Snitch applies a path rule only to the file it pinned, so the
+    upgraded program's connections are denied as "#unknown". Shows both;
+    with go, adds the rules and drops the stale pins. A rule the old
+    version holds twice is added once."""
     if args not in ([], ["go"]):
         err("00062", "upgrade [go] -- it takes nothing else")
-    rules = load_rules(s)
+    model = load_model(s)
+    rules = rules_of(model)
+    pins = check_pins(model)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     add: List[Rule] = []
     seen: Set[str] = set()
@@ -1546,14 +1672,26 @@ def cmd_upgrade(s: Settings, args: Sequence[str]) -> int:
             OUT.result(rule_line(r))
     if not add:
         OUT.msg(" >>> nothing to carry over: no newest Homebrew version lacks a rule of the one before it")
+    for p, now in pins.stale:
+        OUT.result(f"stale pin\t{show_program(p.process)}  {p.kind} {p.ident[:7]}, the file now {now[:7]}")
+    for p in pins.unproven:
+        OUT.msg(f" >>> left: {show_program(p.process)}  {p.kind} {p.ident[:7]} matches its file no more, "
+                f"but no pin of type {p.kind} matches its file -- this reading of {p.kind} is unproven")
+    counts = ", ".join(f"{k} {n}" for k, n in sorted(pins.matched.items())) or "none"
+    OUT.msg(f" >>> {len(pins.stale)} stale pin(s): a path rule matches only the file Little Snitch pinned  "
+            f"[pins matching their file: {counts}]")
+    if not add and not pins.stale:
         return 0
     say_temporaries(rules)
     if args != ["go"]:
-        OUT.msg(f" >>> {len(add)} rule(s) would be added -- '{SCRIPT_NAME} upgrade go' adds them")
+        OUT.msg(f" >>> {len(add)} rule(s) would be added, {len(pins.stale)} stale pin(s) dropped -- "
+                f"'{SCRIPT_NAME} upgrade go' does it")
         return 0
     want = rules + add
-    backup = change_model(s, lambda current: current + add, expect_rules(want))
-    OUT.msg(f" >>> added {len(add)} rule(s)  [rules {len(rules)} -> {len(want)}]")
+    backup = change_model(s, lambda current: current + add, expect_rules(want),
+                          unpin=tuple(p for p, _ in pins.stale))
+    OUT.msg(f" >>> added {len(add)} rule(s)  [rules {len(rules)} -> {len(want)}]; "
+            f"dropped {len(pins.stale)} stale pin(s): Little Snitch pins the file there at its next run")
     OUT.msg(f"    > stored and read back -- proven only by a connection each lets through: {SCRIPT_NAME} log <PROGRAM>")
     OUT.det(f"    > the rules before: {backup}")
     return 0
@@ -1625,7 +1763,7 @@ def cmd_log(s: Settings, args: Sequence[str]) -> int:
     start = since_of(since)
     # A path is that one program, in all its Homebrew versions. A bare name is
     # every program of that name -- the log holds other installs than the one
-    # on $PATH (server: /usr/local's aria2c beside /opt/homebrew's) -- plus the
+    # on $PATH (seen: /usr/local's aria2c beside /opt/homebrew's) -- plus the
     # name it connects as (python3: Python). Every match ignores case, as the
     # file system does: `log python` must find the Python.app that connects.
     pattern: Optional[str] = None
@@ -1837,19 +1975,19 @@ def _host() -> str:
 
 
 def send_line(s: Settings, line: str) -> Tuple[bool, str]:
-    """my-ai send WATCH_TO --as "app my-little-snitch" LINE: whether it went
-    out, and why not. send stores the line in the session's inbox and my-ai
-    delivers it when the session is idle (post would be refused while it
-    works); run by root, my-ai becomes its session user itself, and
-    refuses a folder that user cannot enter -- so it runs from /. MY_AI is
-    found on JOB_PATH only -- the PATH the job runs with -- so a run at a
-    terminal finds what the job finds."""
-    prog = s.my_ai if "/" in s.my_ai else shutil.which(s.my_ai, path=s.job_path)
+    """WATCH_SEND with LINE as its last word: whether it went out, and why
+    not. The command is the config's alone, so the tool knows nothing of
+    who receives the line or how. It runs from / -- a sender that becomes
+    another user (my-ai, run by root) refuses a folder that user cannot
+    enter -- and its first word, a bare name, is found on JOB_PATH only --
+    the PATH the job runs with -- so a run at a terminal finds what the job
+    finds."""
+    name, *rest = s.watch_send
+    prog = name if "/" in name else shutil.which(name, path=s.job_path)
     if not prog:
-        return False, f"no {s.my_ai} on JOB_PATH"
+        return False, f"no {name} on JOB_PATH"
     try:
-        r = subprocess.run([prog, "send", s.watch_to, "--as", f"app {SCRIPT_NAME}", line], cwd="/",
-                           capture_output=True, text=True, timeout=120,
+        r = subprocess.run([prog, *rest, line], cwd="/", capture_output=True, text=True, timeout=120,
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
@@ -1859,8 +1997,37 @@ def send_line(s: Settings, line: str) -> Tuple[bool, str]:
 
 def deliver(s: Settings, lines: List[str], now: float) -> None:
     """The queue first, oldest first, then LINES; once one send fails, it and
-    everything after it wait in the queue for the next run."""
+    everything after it wait in the queue for the next run. One at a time:
+    watch and held both deliver, and the queue is read, sent and rewritten
+    under a lock the kernel drops with its holder."""
     path = s.backup_dir / WATCH_QUEUE
+    with (s.backup_dir / f"{WATCH_QUEUE}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _deliver(s, path, lines, now)
+
+
+_MOMENT: Final = re.compile("\x1f(\\d+)\x1f")
+
+
+def moment(t: float) -> str:
+    """Moment T in a line for WATCH_SEND, kept as it is until the line goes
+    out: then it reads HH:MM:SS on the day it is sent, with its date on any
+    other -- a line queued yesterday names yesterday."""
+    return f"\x1f{int(t)}\x1f"
+
+
+def _clock(t: float, now: float, fmt: str) -> str:
+    """T as FMT, its date first when it is not NOW's day."""
+    when = datetime.datetime.fromtimestamp(t)
+    return f"{when:{fmt}}" if when.date() == datetime.date.fromtimestamp(now) else f"{when:%Y-%m-%d {fmt}}"
+
+
+def shown(line: str, now: float) -> str:
+    """LINE as read at NOW: each moment() in it a clock time, dated when not NOW's day."""
+    return _MOMENT.sub(lambda m: _clock(int(m.group(1)), now, "%H:%M:%S"), line)
+
+
+def _deliver(s: Settings, path: Path, lines: List[str], now: float) -> None:
     queue = [q.split("\t", 2) for q in read_state(path)] + [[str(int(now)), "0", line] for line in lines]
     left: List[str] = []
     for queued, retries, line in queue:
@@ -1868,20 +2035,44 @@ def deliver(s: Settings, lines: List[str], now: float) -> None:
             left.append(f"{queued}\t{retries}\t{line}")
             continue
         late = int(queued) < int(now)
-        text = line + (f" (queued {datetime.datetime.fromtimestamp(int(queued)):%H:%M}, sent "
-                       f"{datetime.datetime.fromtimestamp(now):%H:%M} [{retries} retries])" if late else "")
+        text = shown(line, now) + (f" (queued {_clock(int(queued), now, '%H:%M')}, sent "
+                                   f"{datetime.datetime.fromtimestamp(now):%H:%M} [{retries} retries])" if late else "")
         ok, why = send_line(s, text)
         if ok:
-            OUT.msg(f" >>> sent to {s.watch_to}: {text}")
+            OUT.msg(f" >>> sent by {shlex.join(s.watch_send)}: {text}")
         else:
-            OUT.warn(f"not sent to {s.watch_to}, queued: {why}")
+            OUT.warn(f"not sent by {shlex.join(s.watch_send)}, queued: {why}")
             left.append(f"{queued}\t{int(retries) + 1}\t{line}")
     write_state(path, left)
 
 
+def denies_since(s: Settings, start: datetime.datetime) -> List[Tuple[str, Rule]]:
+    """The deny rules of each change backup written since START, with the
+    backup's time (UTC, as log-traffic dates a row): a backup is the rules
+    just before a change, so a deny in one dated at or after a denial was
+    there after it -- as a deny there now is -- even when that change removed
+    it (a tool's deny-probe-remove, seconds apart, between two watch runs)."""
+    found: List[Tuple[str, Rule]] = []
+    for f in sorted(s.backup_dir.glob(_BACKUP_NAME)):
+        try:
+            when = datetime.datetime.strptime(f.name[:17], "%Y-%m-%d_%H%M%S").astimezone(datetime.timezone.utc)
+        except ValueError:
+            continue
+        if when < start.replace(microsecond=0):
+            continue
+        try:
+            rules = cast(Dict[str, object], json.loads(f.read_text(encoding="utf-8"))).get("rules")
+        except (OSError, ValueError) as e:
+            OUT.msg(f" >>> backup {f} unreadable, its rules not counted: {e}")
+            continue
+        found += [(f"{when:%Y-%m-%dT%H:%M:%SZ}", r) for r in cast(List[Rule], rules or [])
+                  if r.get("action") == "deny" and not r.get("disabled")]
+    return found
+
+
 def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     """What Little Snitch denied since the last run that no deny rule asked
-    for. Run by the job, it sends each to WATCH_TO -- once, then every
+    for. Run by the job, it sends each by WATCH_SEND -- once, then every
     WATCH_REPEAT while it keeps happening -- and says the same of what keeps
     it from watching; at a terminal it only shows, and keeps no state."""
     if args:
@@ -1908,7 +2099,7 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     def finish() -> None:
         if attended:
             for line in messages:
-                OUT.result(line)
+                OUT.result(shown(line, now))
             return
         deliver(s, messages, now)
         write_state(s.backup_dir / WATCH_SEEN, ["\t".join(v) for v in seen.values()])
@@ -1922,9 +2113,14 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
         finish()
         raise
     found: Dict[str, Denied] = {}
+    earlier: Optional[List[Tuple[str, Rule]]] = None     # read only for a denial no deny rule covers now
     for row in rows:
         n = int(row.get("denyCount") or 0)
         if not n or any(asked_for(r, row) for r in rules):
+            continue
+        if earlier is None:
+            earlier = denies_since(s, start)
+        if any(at >= row["date"] and asked_for(r, row) for at, r in earlier):
             continue
         d = Denied(show_program(row.get("connectingExecutable") or ""), show_program(row.get("parentAppExecutable") or ""),
                    row.get("remoteHostname") or row.get("ipAddress") or "?",
@@ -1938,8 +2134,8 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     for d in found.values():
         name = shlex.quote(os.path.basename(d.exe) or "?")
         if d.key not in seen:
-            first = (d.first or start).astimezone()
-            messages.append(f"{here}: {d.what}, {d.denied} denied, {first:%H:%M:%S}) -- no deny rule asked for it: "
+            messages.append(f"{here}: {d.what}, {d.denied} denied, {moment((d.first or start).timestamp())}) "
+                            f"-- no deny rule asked for it: "
                          f"{SCRIPT_NAME} log {name} --denied")
             seen[d.key] = [d.key, str(int(now)), str(int(now)), str(d.denied)]
             continue
@@ -1969,7 +2165,7 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
 
 
 def cmd_test_send(s: Settings, args: Sequence[str]) -> int:
-    """ONE test line to WATCH_TO by exactly watch's path; an error when it
+    """ONE test line by exactly watch's path (WATCH_SEND); an error when it
     does not go out -- never queued: it is the proof the path works."""
     if args:
         err("00067", "--test-send takes nothing")
@@ -1978,9 +2174,133 @@ def cmd_test_send(s: Settings, args: Sequence[str]) -> int:
             f"{datetime.datetime.now():%Y-%m-%d %H:%M}, config {' + '.join(map(str, s.files))} -- no action needed")
     ok, why = send_line(s, line)
     if not ok:
-        err("00068", f"test message to {s.watch_to} not sent: {why}")
-    OUT.msg(f" >>> test message sent to {s.watch_to} {why}")
+        err("00068", f"test message not sent by {shlex.join(s.watch_send)}: {why}")
+    OUT.msg(f" >>> test message sent by {shlex.join(s.watch_send)} {why}")
     return 0
+
+
+HELD_FAILED: Final = "held.failed"       # in BACKUP_DIR: when held last sent that its stream ended (epoch)
+_PID_LOOKUP: Final = re.compile(r'"pid"=(\d+)')
+_LOG_TIME: Final = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)")
+# the alert's panel: 'LSAEventForwardingPanel' (Error) and 'Window <LSAConnectionAlertPanel ...> ordered front'
+# (Info), both seen with each alert looked at (one Mac, 2026-11-16 and 2026-12-09), neither in an hour without one
+_ALERT_PANEL: Final = re.compile(r"LSAEventForwardingPanel|LSAConnectionAlertPanel")
+# a pid lookup is an alert's when its panel line follows within this: 0.13 s and 0.48 s seen
+ALERT_AFTER_LOOKUP: Final = 2.0
+
+
+def _log_stamp(line: str) -> float:
+    """A log line's time (epoch); now for a line without one."""
+    m = _LOG_TIME.match(line)
+    if m:
+        try:
+            return datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f" if "." in m.group(1)
+                                              else "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            pass
+    return time.time()
+
+
+def connections_of(s: Settings, pid: int) -> List[str]:
+    """Process PID's internet connections, by lsof: 'out tcp 104.20.26.136:443'
+    -- the remote address and port; 'in' when its local port is one PID
+    listens on. Little Snitch holds a connection after its handshake, so lsof
+    shows it ESTABLISHED while the alert waits. A socket with no remote (a
+    listener, udp) is no connection; [] when lsof finds none or cannot run."""
+    try:
+        r = subprocess.run([s.lsof, "-a", "-n", "-P", "-p", str(pid), "-i", "-F", "PnT"], capture_output=True,
+                           text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    socks: List[List[str]] = []         # [protocol, name, state], one per open file
+    for line in r.stdout.splitlines():
+        if line.startswith("f"):
+            socks.append(["", "", ""])
+        elif socks and line.startswith("P"):
+            socks[-1][0] = line[1:].lower()
+        elif socks and line.startswith("n"):
+            socks[-1][1] = line[1:]
+        elif socks and line.startswith("TST="):
+            socks[-1][2] = line[4:]
+    listens = {name.rsplit(":", 1)[-1] for _, name, state in socks if state == "LISTEN"}
+    found: List[str] = []
+    for proto, name, _ in socks:
+        if "->" in name:
+            local, remote = name.split("->", 1)
+            found.append(f"{'in' if local.rsplit(':', 1)[-1] in listens else 'out'} {proto} {remote}")
+    return found
+
+
+def program_of(pid: int) -> str:
+    """The path of process PID's program, by the kernel (libproc's
+    proc_pidpath: no process started, root reads any pid); "" when it is gone."""
+    buf = ctypes.create_string_buffer(4096)
+    n = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buf, len(buf))
+    return buf.value.decode(errors="replace") if n > 0 else ""
+
+
+def cmd_held(s: Settings, args: Sequence[str]) -> int:
+    """Each connection Little Snitch holds at an alert, as it happens -- watch
+    cannot see one: Little Snitch keeps no row of it. When an alert opens,
+    Little Snitch Agent looks the program up by its pid and then shows the
+    alert's panel, Debug messages that only a running `log stream` sees; a
+    lookup no panel follows (a program merely looked up) is no alert. The
+    connections are lsof's, at the panel. Run by the job, it sends each
+    program once by WATCH_SEND; at a terminal it only shows. It ends when the
+    stream does -- an error, sent once per WATCH_REPEAT -- and launchd starts
+    it again."""
+    if args:
+        err("00072", "held takes nothing")
+    phase("watching Little Snitch's alerts")
+    prepare_dir(s)
+    attended = _attended()
+    here = f"{SCRIPT_NAME}@{_host()}"
+    cmd = [s.apple_log, "stream", "--level", "debug", "--style", "compact",
+           "--predicate", 'process == "Little Snitch Agent"']
+    OUT.msg(f" >>> reading {shlex.join(cmd)}")
+    sent: Set[Tuple[int, str]] = set()
+    looked: Dict[int, float] = {}    # pid -> its first lookup's time (epoch)
+    last = ""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             text=True, errors="replace")
+    except OSError as e:
+        why = f"{shlex.join(cmd)} cannot run: {e.strerror or e}"
+    else:
+        assert p.stdout is not None
+        for line in p.stdout:
+            m = _PID_LOOKUP.search(line)
+            if m is not None:
+                at = _log_stamp(line)
+                pid = int(m.group(1))
+                if pid not in looked or at - looked[pid] > ALERT_AFTER_LOOKUP:
+                    looked[pid] = at
+                continue
+            last = line.strip() or last
+            if not _ALERT_PANEL.search(line):
+                continue
+            now = _log_stamp(line)
+            alerts = [(pid, t0) for pid, t0 in looked.items() if now - t0 <= ALERT_AFTER_LOOKUP]
+            looked.clear()
+            for pid, since in alerts:
+                prog = program_of(pid)
+                if (pid, prog) in sent:
+                    continue
+                sent.add((pid, prog))
+                conns = ", ".join(connections_of(s, pid)) or "no connection seen by lsof"
+                text = (f"{here}: HELD {os.path.basename(prog) or '?'} (pid {pid}) at an alert since {moment(since)} -- "
+                        f"{conns} -- needs a rule from the tool that owns it")
+                if attended:
+                    OUT.result(shown(text, time.time()))
+                else:
+                    deliver(s, [text], time.time())
+        why = f"{shlex.join(cmd)} ended [rc {p.wait()}]" + (f": {last[:200]}" if last else "")
+    now = time.time()
+    failed = read_state(s.backup_dir / HELD_FAILED)
+    if not attended and (not failed or now - float(failed[0]) >= s.watch_repeat):
+        deliver(s, [f"{here}: cannot watch alerts -- {why}"], now)
+        write_state(s.backup_dir / HELD_FAILED, [str(now)])
+    err("00073", why)
 
 
 # --- --install ---------------------------------------------------------------------
@@ -2030,22 +2350,17 @@ def job_body(data: bytes) -> bytes:
     return b"".join(ln for ln in data.splitlines(True) if not ln.startswith(OWNER_STAMP.encode()))
 
 
-def cmd_install(s: Settings, args: Sequence[str]) -> int:
-    """The watch job, its state and log directories, and the rule for its
-    messages: each checked and shown [ ok ] or [FIX]; go fixes them. A second
-    go finds nothing."""
-    if args not in ([], ["go"]):
-        err("00065", "--install [go] -- it takes nothing else")
-    go = args == ["go"]
-    label = f"{s.launchd_prefix}_watch"
+def check_job(s: Settings, verb: str, when: Mapping[str, object], how: str) -> Optional[Callable[[], str]]:
+    """The LaunchDaemon LAUNCHD_PREFIX_VERB, running `-Q VERB` as root WHEN
+    (its launchd keys), HOW in words: shown [ ok ] or [FIX]; the fix, or
+    None when there is nothing to fix."""
+    label = f"{s.launchd_prefix}_{verb}"
     plist = s.launchd_daemon_dir / f"{label}.plist"
     job = plistlib.dumps({
-        "Label": label, "ProgramArguments": [_self_path(), "-Q", "watch"],
-        "StartInterval": s.watch_interval, "RunAtLoad": True,
+        "Label": label, "ProgramArguments": [_self_path(), "-Q", verb], **when,
         "EnvironmentVariables": {"PATH": s.job_path},
         "StandardOutPath": str(s.watch_log), "StandardErrorPath": str(s.watch_log),
     })
-    fixes: List[Tuple[str, Callable[[], str]]] = []
 
     def loaded() -> bool:
         r = subprocess.run([s.launchctl, "print", f"system/{label}"], capture_output=True, timeout=30,
@@ -2066,18 +2381,37 @@ def cmd_install(s: Settings, args: Sequence[str]) -> int:
                            timeout=60, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
             err("00066", f"{s.launchctl} bootstrap system {plist} failed [rc {r.returncode}]: {(r.stderr or r.stdout).strip()[:200]}")
-        return f"job {label} (every {s.watch_interval} s)"
+        return f"job {label} ({how})"
 
     current = plist.read_bytes() if plist.is_file() else None
     same = current is not None and job_body(current) == job
     stamped = current is not None and OWNER_STAMP.encode() in current
     if same and stamped and loaded():
-        OUT.result(f"[ ok ] job {label}: every {s.watch_interval} s, as root")
-    else:
-        why = ("not installed" if current is None else "differs from this build's" if not same
-               else "its owner comment is missing (my-rollout reads it)" if not stamped else "not loaded")
-        OUT.result(f"[FIX] job {label}: {why} (every {s.watch_interval} s, as root)")
-        fixes.append(("added", fix_job))
+        OUT.result(f"[ ok ] job {label}: {how}, as root")
+        return None
+    why = ("not installed" if current is None else "differs from this build's" if not same
+           else "its owner comment is missing (my-rollout reads it)" if not stamped else "not loaded")
+    OUT.result(f"[FIX] job {label}: {why} ({how}, as root)")
+    return fix_job
+
+
+def cmd_install(s: Settings, args: Sequence[str]) -> int:
+    """The watch and held jobs, their state and log directories, and the rule
+    for their messages: each checked and shown [ ok ] or [FIX]; go fixes them.
+    A second go finds nothing."""
+    if args not in ([], ["go"]):
+        err("00065", "--install [go] -- it takes nothing else")
+    go = args == ["go"]
+    fixes: List[Tuple[str, Callable[[], str]]] = []
+    # held runs for good; a stream that keeps ending is started again at most
+    # once per WATCH_INTERVAL, not every 10 s (launchd's default)
+    for verb, when, how in (("watch", {"StartInterval": s.watch_interval, "RunAtLoad": True},
+                             f"every {s.watch_interval} s"),
+                            ("held", {"KeepAlive": True, "RunAtLoad": True, "ThrottleInterval": s.watch_interval},
+                             "kept running")):
+        fix = check_job(s, verb, when, how)
+        if fix is not None:
+            fixes.append(("added", fix))
     dirs = [d for d in (s.backup_dir, s.watch_log.parent) if not d.is_dir()]
     if dirs:
         OUT.result(f"[FIX] state and log directories: {', '.join(map(str, dirs))} missing")
@@ -2178,9 +2512,10 @@ RULES
                                   Any other is its path: a Homebrew one gets
                                   '*' for its version folder -- Little
                                   Snitch's one wildcard -- and a Python is its
-                                  Python.app. So upgrades keep the rule (a new
-                                  python@3.16 is another program: upgrade
-                                  carries the rules over)
+                                  Python.app. An upgrade needs `upgrade go`:
+                                  it drops Little Snitch's pin of the old
+                                  file, and carries the rules over to a new
+                                  python@3.16, another program
                          REMOTE   a domain (and its hosts), a host with
                                   --host, addresses with --address (one,
                                   a pattern 203.0.113.*, or a list
@@ -2208,9 +2543,13 @@ RULES
                        lacks that the version just before it has: python@3.16
                        beside rules for python@3.15 only -- Little Snitch
                        takes a new minor version for another program. Older
-                       versions' rules are left. Shows them, each the old
-                       rule with the new program; with go, adds them. Run
-                       after brew upgrade
+                       versions' rules are left. And the stale pins: Little
+                       Snitch applies a path rule only to the file it pinned
+                       when it first saw it run, so an upgraded program's
+                       connections are denied as "#unknown". Shows both; with
+                       go, adds the rules and drops the stale pins (Little
+                       Snitch pins the file there at its next run). Run after
+                       brew upgrade
 
   A change exports the rules (the backup, in BACKUP_DIR; the newest
   BACKUP_KEEP are kept), exports again and
@@ -2232,26 +2571,36 @@ TRAFFIC
                        program of that name, a path that program in all its
                        versions; anything else is a part of the line.
                        --since reaches as far back as Little Snitch keeps:
-                       on server, 14 months (2025-08-13 on 2026-10-28)
+                       on one Mac, 14 months (2025-08-13 on 2026-10-28)
   watch                what Little Snitch denied since the last run that no
                        deny rule asked for -- a program that needs a rule.
-                       Run by the job: sends each to the my-ai session
-                       WATCH_TO, once and then every WATCH_REPEAT, and says
+                       Run by the job: sends each by WATCH_SEND (my-ai,
+                       to this tool's session), once and then every
+                       WATCH_REPEAT, and says
                        so when it cannot watch (Little Snitch unreadable, no
                        traffic for WATCH_SILENT); a message that cannot go out
                        waits in a queue. At a terminal it only shows. A
                        connection held at an alert is not seen: Little
-                       Snitch shows it nowhere
+                       Snitch keeps no row of it -- held sees it
+  held                 each connection Little Snitch holds at an alert, as
+                       it happens, with its connections (lsof): Little Snitch
+                       Agent looks the program up by its pid, then shows the
+                       alert's panel, which only a running `log stream
+                       --level debug` sees. Run by its job, it sends each program
+                       once by WATCH_SEND, like watch; at a terminal it only
+                       shows, until Ctrl-C. When the stream ends it says so,
+                       once per WATCH_REPEAT, and launchd starts it again
 
 ADMIN
   diag roundtrip [go]  export, restore unchanged, compare -- needed once
   diag events [--since 10m]   Little Snitch's own messages
-  --install [go]       the watch job (a LaunchDaemon, every
-                       WATCH_INTERVAL s), its state and log directories, and
-                       the rule for its messages; shows what is missing, go
-                       sets it up
-  --test-send          one test line to WATCH_TO by exactly watch's path
-                       (MY_AI on JOB_PATH); an error when it does not go out
+  --install [go]       the watch job (a LaunchDaemon, every WATCH_INTERVAL
+                       s), the held job (one, kept running), their state and
+                       log directories, and the rule for their messages;
+                       shows what is missing, go sets it up
+  --test-send          one test line by exactly watch's path (WATCH_SEND,
+                       its program on JOB_PATH); an error when it does not
+                       go out
 
 OPTIONS
   -Q, --quiet              nothing on the terminal but results and errors
@@ -2281,7 +2630,7 @@ EXAMPLES
   {SCRIPT_NAME} cleanup go
   {SCRIPT_NAME} upgrade go"""
 
-COMMANDS: Final = ("list", "allow", "deny", "remove", "cleanup", "upgrade", "log", "watch", "diag", "help")
+COMMANDS: Final = ("list", "allow", "deny", "remove", "cleanup", "upgrade", "log", "watch", "held", "diag", "help")
 
 
 @dataclass
@@ -2379,6 +2728,8 @@ def run(argv: Sequence[str]) -> int:
         return cmd_log(s, c.args)
     if c.command == "watch":
         return cmd_watch(s, c.args)
+    if c.command == "held":
+        return cmd_held(s, c.args)
     if c.command == "--install":
         return cmd_install(s, c.args)
     if c.command == "--test-send":
@@ -2394,12 +2745,12 @@ _{SCRIPT_NAME.replace('-', '_')}() {{
         remove:'remove rules by ID' cleanup:'remove the outdated rules'
         upgrade:'the rules a newer Homebrew version lacks'
         log:'the traffic Little Snitch counted' watch:'what Little Snitch denied, unasked'
-        diag:'roundtrip, events')
+        held:'what Little Snitch holds at an alert' diag:'roundtrip, events')
   if (( CURRENT == 2 )); then
     _describe command cmds
     _arguments '-Q[quiet]' '-V[verbose]' '-D[debug]' '--config[config file]:file:_files' \\
       '--create-config[the default config]' '--run-tests[the built-in tests]' '--version[the exact build]' \\
-      '--install[the watch job]' '--test-send[one test message by the watch path]'
+      '--install[the watch and held jobs]' '--test-send[one test message by the watch path]'
     return
   fi
   case $words[2] in
@@ -2463,7 +2814,7 @@ def main(argv: Sequence[str]) -> int:
                   f"run it again")
         return 130
     except OSError as e:
-        OUT.error(f"ERROR 00054 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
+        OUT.error(f"ERROR 00070 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
         return 1
     except Exception as e:   # a bug: one line here, the trace in a file
         where = trace_file()
@@ -2471,7 +2822,7 @@ def main(argv: Sequence[str]) -> int:
             where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
         except OSError:
             where = Path("(not written)")
-        OUT.error(f"ERROR 00055 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
+        OUT.error(f"ERROR 00071 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
         return 70
 
 
@@ -2514,10 +2865,10 @@ if cmd == "restore-model":
     for r in m["rules"]:                       # as Little Snitch does: a restore ends the temporary rules
         if r.pop("lifetime", None):
             r.update({"action": "suggestion", "origin": "expiredTemporary", "approved": False})
-        if r.get("uid") == 0:                  # ...and keeps root's rule as owner system (mac1, 2026-10-28)
+        if r.get("uid") == 0:                  # ...and keeps root's rule as owner system (seen 2026-10-28)
             del r["uid"]
             r["owner"] = "system"
-        if "," in r.get("remote-addresses", ""):   # ...and sorts an address list (mac2, 2026-11-03)
+        if "," in r.get("remote-addresses", ""):   # ...and sorts an address list (seen 2026-11-03)
             r["remote-addresses"] = ", ".join(sorted(a.strip() for a in r["remote-addresses"].split(",")))
     json.dump(m, open(model, "w")); open(os.path.join(d, "restored"), "a").write("x\n"); sys.exit(0)
 if cmd == "log-traffic":
@@ -2597,10 +2948,10 @@ class T:
         self.bad: List[str] = []
         self.extra = ""         # config lines every run of this test gets
         self.stub = folder / "littlesnitch"
-        self.stub.write_text(f"#!{sys.executable}\n" + STUB.split("\n", 1)[1], encoding="utf-8")
+        self.stub.write_text(STUB, encoding="utf-8")
         self.stub.chmod(0o755)
         self.codesign = folder / "codesign"
-        self.codesign.write_text(f"#!{sys.executable}\n" + CODESIGN_STUB.split("\n", 1)[1], encoding="utf-8")
+        self.codesign.write_text(CODESIGN_STUB, encoding="utf-8")
         self.codesign.chmod(0o755)
         self.signatures: Dict[str, str] = {}
         self.cellar = folder / "Cellar"
@@ -2614,6 +2965,9 @@ class T:
         self.signed("/usr/bin/curl", "com.apple.curl", "platform")
         self.signed("/sbin/ping", "com.apple.ping", "platform")
         (folder / "bin").mkdir()
+        # the stubs' `#!/usr/bin/env python3` finds this Python first on the tests' PATH: an interpreter in a #!
+        # line must be a binary, and sys.executable may be a script (my-rollout's copy test makes it its shim)
+        (folder / "bin" / "python3").symlink_to(sys.executable)
         (folder / "bin" / "aria2c").symlink_to(prog)
         (folder / "traffic.csv").write_text(TRAFFIC.format(cellar=self.cellar), encoding="utf-8")
         self.model([
@@ -2941,7 +3295,7 @@ def t_allow_via(t: T) -> None:
             f"the same rule with a via is another rule, not 'already there': {errs}")
     t.check(new.get("process") == f"script.{script}" and new.get("via") == "path." + star[1:],
             f"a script as Little Snitch names one; a Homebrew via as its alert writes one "
-            f"(path.usr/local/Cellar/pure-ftpd/*/sbin/pure-ftpd on server): {new}")
+            f"(path.usr/local/Cellar/pure-ftpd/*/sbin/pure-ftpd): {new}")
     t.check("connection it lets through: my-little-snitch log aria2c" in errs,
             f"the proof is the via program's log -- it is what connects: {errs}")
     rc, _, errs = t.run(["allow", str(script), "example.org", "--via", "/usr/bin/curl"])
@@ -2994,7 +3348,7 @@ def t_allow_icmp(t: T) -> None:
     t.check(rc == 0 and "added:" in errs and new.get("protocol") == "icmp" and "ports" not in new
             and new.get("process") == f"script.{script}" and new.get("via") == "identifier.APPLE/com.apple.ping"
             and new.get("remote") == "local-net",
-            f"the rule server's export holds for my-network-change: script via ping, local-net, icmp: {new} {errs}")
+            f"the rule a real export holds for my-network-change: script via ping, local-net, icmp: {new} {errs}")
     t.check("local-net  icmp  " in errs, f"shown as icmp, no port: {errs}")
     rc, _, errs = t.run(["allow", "go", *ping])
     t.check(rc == 0 and "already there" in errs, f"again: said, never doubled: {errs}")
@@ -3109,6 +3463,51 @@ def t_list_lagging_versions(t: T) -> None:
     t.check("is installed" not in errs, f"only the rules shown are looked at: {errs}")
 
 
+def t_upgrade_drops_stale_pins(t: T) -> None:
+    # server 2026-12-08: brew upgraded syncthing 2.1.7 -> 2.2.0; rule 2843db names it by path, but Little Snitch had
+    # pinned 2.1.7's file (fileHash b1fa3e0...), so every incoming connection to 2.2.0 was "#unknown", denied
+    t.passed_roundtrip()
+    st = t.cellar / "syncthing" / "2.2.0" / "bin" / "syncthing"
+    st.parent.mkdir(parents=True)
+    st.write_bytes(b"syncthing 2.2.0")
+    tool = t.dir / "bin" / "tool.sh"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    old = "b1fa3e02ca792cf8a41cd22b15b7a1bbc1aa4a17eb49aae98677c1590f3ff4d8"
+    tool_hash = hashlib.sha256(tool.read_bytes()).hexdigest()
+    gone = t.cellar / "aria2" / "9.9" / "bin" / "aria2c"           # a program whose type this reading does not know
+    gone.parent.mkdir(parents=True)
+    gone.write_bytes(b"x")
+    proc = "path." + str(t.cellar)[1:] + "/syncthing/*/bin/syncthing"
+    other = "path." + str(t.cellar)[1:] + "/aria2/*/bin/aria2c"
+    rule: Rule = {"action": "allow", "direction": "incoming", "process": proc, "remote": "any", "uid": t.uid}
+    # Little Snitch's own names for the two tables were not seen: the code finds them by their entries
+    model = {"rules": [rule], "pins": {proc: {"codeIdentifier": old, "type": "fileHash"},
+                                       "script." + str(tool): {"codeIdentifier": tool_hash, "type": "fileHash"},
+                                       other: {"codeIdentifier": "1478", "type": "someHash"}},
+             "byIdentity": {f"SHA256/{old}": proc, f"SHA256/{tool_hash}": "script." + str(tool)}}
+    (t.dir / "model.json").write_text(json.dumps(model), encoding="utf-8")
+    rc, out, errs = t.run(["-Q", "upgrade"])
+    t.check(rc == 0 and out.count("stale pin") == 1 and "syncthing/*/bin/syncthing  fileHash b1fa3e0" in out,
+            f"-Q upgrade names the stale pin on stdout, which makes my-system-update run upgrade go: {out} {errs}")
+    t.check("script" not in out and "aria2c" not in out, f"a pin matching its file, an unknown type: not stale: {out}")
+    rc, out, errs = t.run(["upgrade", "go"])
+    m = json.loads((t.dir / "model.json").read_text(encoding="utf-8"))
+    t.check(rc == 0 and proc not in m["pins"] and f"SHA256/{old}" not in m["byIdentity"],
+            f"go drops the pin from both tables: {m} {errs}")
+    t.check("script." + str(tool) in m["pins"] and f"SHA256/{tool_hash}" in m["byIdentity"] and other in m["pins"]
+            and m["rules"][0]["process"] == proc, f"the rest stays: {m}")
+    t.check("[pins matching their file: fileHash 1]" in errs, f"the raw count beside it: {errs}")
+    rc, out, errs = t.run(["upgrade", "go"])
+    t.check(rc == 0 and out == "" and " 0 stale pin(s)" in errs, f"a second run finds nothing: {out} {errs}")
+    # a type no pin matches: this reading of it is unproven, so nothing is dropped on its say-so
+    model["pins"] = {proc: {"codeIdentifier": old, "type": "fileHash"}}
+    (t.dir / "model.json").write_text(json.dumps(model), encoding="utf-8")
+    rc, out, errs = t.run(["upgrade", "go"])
+    m = json.loads((t.dir / "model.json").read_text(encoding="utf-8"))
+    t.check(rc == 0 and out == "" and proc in m["pins"] and "unproven" in errs,
+            f"no fileHash pin matches: left, and said: {out} {errs}")
+
+
 def t_upgrade_carries_rules(t: T) -> None:
     t.passed_roundtrip()
     v14, v15, v16 = t.python("3.14"), t.python("3.15"), t.python("3.16")
@@ -3127,7 +3526,7 @@ def t_upgrade_carries_rules(t: T) -> None:
     shown = out.splitlines()
     t.check(rc == 0 and len(shown) == 3 and all("python@3.16/*/" in x for x in shown),
             f"3 rules shown, each for python@3.16: {out} {errs}")
-    t.check(len(t.rules()) == before and "upgrade go' adds them" in errs, f"without go nothing changes: {errs}")
+    t.check(len(t.rules()) == before and "upgrade go' does it" in errs, f"without go nothing changes: {errs}")
     rc, out, errs = t.run(["upgrade", "go"])
     added = [r for r in t.rules() if "python@3.16" in str(r.get("process")) and r.get("remote-domains") != "keep.org"]
     t.check(rc == 0 and len(t.rules()) == before + 3 and len(added) == 3,
@@ -3155,8 +3554,9 @@ def t_python_is_its_app(t: T) -> None:
     app.write_text("x")
     (fw / "bin" / "python3.15").write_text("x")
     (fw / "bin" / "python3.15").chmod(0o755)
-    (t.dir / "bin" / "python3").symlink_to(fw / "bin" / "python3.15")
-    rc, _, errs = t.run(["allow", "python3", "example.org"])
+    # python3.15, not python3: bin/python3 is the stubs' interpreter (T)
+    (t.dir / "bin" / "python3.15").symlink_to(fw / "bin" / "python3.15")
+    rc, _, errs = t.run(["allow", "python3.15", "example.org"])
     want = f"process: {t.cellar}/python@3.15/*/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python\n"
     t.check(rc == 0 and want in errs, f"Little Snitch's own form: only the version folder '*', as its Python.app: {errs}")
     for bad in (f"{t.cellar}/python@*/*/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python",
@@ -3169,7 +3569,7 @@ def t_python_is_its_app(t: T) -> None:
 
 def t_backups_are_pruned(t: T) -> None:
     """After a change, only the newest BACKUP_KEEP backups (<date>_<time>.json,
-    one per change) are left -- mac1 held 400 of them, 0.7 GB, by 2026-11-15.
+    one per change) are left -- one Mac held 400 of them, 0.7 GB, by 2026-11-15.
     Nothing else in BACKUP_DIR is touched: not the roundtrip record, the kept
     denies, the watch's state, nor a .json named otherwise. A failed change
     prunes nothing."""
@@ -3224,7 +3624,7 @@ def t_settling_is_no_change(t: T) -> None:
     rc, _, errs = t.run(["allow", "go", "aria2c", "x.org"])
     t.check(rc == 0 and "added:" in errs and (t.dir / "restored").exists(),
             f"rules reordered, re-dated, approved, a temporary one expired between the exports -- "
-            f"Little Snitch's own, nothing a restore would lose (mac1: ERROR 00028 twice, mid-run): {errs}")
+            f"Little Snitch's own, nothing a restore would lose (seen: ERROR 00028 twice, mid-run): {errs}")
 
 
 def t_temporary_rules_end(t: T) -> None:
@@ -3321,10 +3721,10 @@ def t_watch_sends_new_denies(t: T) -> None:
     t.passed_roundtrip()
     ai = t.dir / "my-ai"
     ai.write_text('#!/bin/sh\nd=$(dirname "$0")\n[ -e "$d/ai-busy" ] && { echo "the watcher is busy" >&2; exit 1; }\n'
-                  '[ "$1 $2 $3 $4" = "send watcher --as app my-little-snitch" ] || { echo "called: $*" >&2; exit 2; }\n'
-                  'printf \'%s\\n\' "$5" >> "$d/posts.log"\n')
+                  '[ "$1|$2|$3" = "to|a session|--flag" ] || { echo "called: $*" >&2; exit 2; }\n'
+                  'printf \'%s\\n\' "$4" >> "$d/posts.log"\n')
     ai.chmod(0o755)
-    t.extra = f'MY_AI="{ai}"\n'
+    t.extra = f'WATCH_SEND="{ai} to \'a session\' --flag"\n'
     aria = f"{t.cellar}/aria2/1.37.0/bin/aria2c"
     star = f"path.{str(t.cellar)[1:]}/aria2/*/bin/aria2c"
     header = TRAFFIC.splitlines()[0]
@@ -3372,51 +3772,115 @@ def t_watch_sends_new_denies(t: T) -> None:
         t.run(["watch"])
         t.check(len(posts()) == 3 and "other.example" in posts()[2] and "(queued " in posts()[2] and "[1 retries])" in posts()[2]
                 and not read_state(state / WATCH_QUEUE), f"delivered late, marked so: {posts()}")
+        # the real case, server 2026-12-09 18:06: denied 2026-12-08 17:42:48, queued 17:43, sent the next day -- it
+        # read '(... 17:42:48) ... (queued 17:43, sent 18:06 [0 retries])', as if today
+        event = datetime.datetime(2026, 12, 8, 17, 42, 48).timestamp()
+        write_state(state / WATCH_QUEUE, [f"{int(event) + 12}\t0\t{SCRIPT_NAME}@server: DENIED #unknown -> "
+                                          f"203.0.113.202:993 (owner _dovenull, 1 denied, {moment(event)})"])
+        traffic(ahead=22)
+        t.run(["watch"])
+        t.check(len(posts()) == 4 and "(owner _dovenull, 1 denied, 2026-12-08 17:42:48)" in posts()[3]
+                and "(queued 2026-12-08 17:43, sent " in posts()[3], f"sent on a later day: both times dated: {posts()}")
+        t.check(re.search(r", 3 denied, \d\d:\d\d:\d\d\)", posts()[0]) is not None, f"sent the same day: no date: {posts()}")
         write_state(state / WATCH_TRAFFIC, [str(time.time() - 2 * 86400)])
         t.run(["watch"])
-        t.check(len(posts()) == 4 and "cannot watch -- Little Snitch kept no traffic since" in posts()[3],
+        t.check(len(posts()) == 5 and "cannot watch -- Little Snitch kept no traffic since" in posts()[4],
                 f"an empty history: {posts()}")
         _attended = lambda: True
         before = (state / WATCH_SEEN).read_text()
         traffic(("attended.example", 1), ahead=25)
         rc, out, errs = t.run(["watch"])
-        t.check(rc == 0 and len(posts()) == 4 and "attended.example" in out
+        t.check(rc == 0 and len(posts()) == 5 and re.search(r"attended\.example.*, 1 denied, \d\d:\d\d:\d\d\)", out) is not None
                 and (state / WATCH_SEEN).read_text() == before, f"at a terminal: shown, not sent, no state: {out} {errs}")
         _attended = lambda: False
         t.mode("unauthorized")
         rc, _, errs = t.run(["watch"])
-        t.check(rc == 1 and len(posts()) == 5 and "cannot watch -- Little Snitch refuses" in posts()[4],
+        t.check(rc == 1 and len(posts()) == 6 and "cannot watch -- Little Snitch refuses" in posts()[5],
                 f"an unreadable Little Snitch: {posts()} {errs}")
     finally:
         _attended = old
 
 
+def t_watch_removed_deny(t: T) -> None:
+    """watch: a deny rule a tool wrote, which denied a connection and was
+    removed before the watch ran, still asked for that denial (the change's
+    backup holds it); one removed BEFORE a denial did not. The real case,
+    server 2026-11-27: my-ai's steps wrote 'deny any example.com' 00:58:17, ran
+    curl http://example.com/ 00:58:21 and removed the deny 00:58:25; the
+    watch at 00:59 sent 'DENIED curl -> example.com:80 ... -- no deny rule
+    asked for it'."""
+    global _attended
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    header = TRAFFIC.splitlines()[0]
+
+    def traffic(host: str, ahead: int) -> None:
+        when = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},93.184.215.14,{host},6,80,1,2,0,0,"/usr/bin/curl",\n',
+                                           encoding="utf-8")
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    for host in ("example.com", "example.net"):
+        rc, _, errs = t.run(["deny", "go", "any", host, "--port", "any", "--owner", "anyone"])
+        t.check(rc == 0, f"deny {host}: {errs}")
+    old = _attended
+    _attended = lambda: False
+    try:
+        traffic("example.com", -2)
+        _, out, _ = t.run(["list", "example.com"])
+        rc, _, errs = t.run(["remove", "go"], stdin=out)
+        t.check(rc == 0 and not any(r.get("remote-domains") == "example.com" for r in t.rules()), f"removed: {errs}")
+        rc, _, errs = t.run(["watch"])
+        t.check(rc == 0 and posts() == [], f"denied, then its deny removed: asked for, not sent: {posts()} {errs}")
+        _, out, _ = t.run(["list", "example.net"])
+        t.run(["remove", "go"], stdin=out)
+        traffic("example.net", 2)
+        rc, _, errs = t.run(["watch"])
+        t.check(rc == 0 and len(posts()) == 1 and "DENIED curl -> example.net:80" in posts()[0],
+                f"its deny removed, then denied: no deny asked for it, sent: {posts()} {errs}")
+    finally:
+        _attended = old
+
+
 def t_test_send(t: T) -> None:
-    """--test-send sends ONE line by exactly watch's path (MY_AI found on
-    JOB_PATH, my-ai send to WATCH_TO, run from / -- my-ai, become the
-    session user, refuses a folder that user cannot enter, as root's
-    rollout steps run from) and says so with my-ai's rc; when my-ai
+    """--test-send sends ONE line by exactly watch's path (the default
+    WATCH_SEND: my-ai, found on JOB_PATH, sends to py/my-little-snitch --
+    never the session 'watcher', retired 2026-11-24 -- run from / -- my-ai,
+    become the session user, refuses a folder that user cannot enter, as
+    root's rollout steps run from) and says so with my-ai's rc; when my-ai
     cannot take it -- refused, or not on JOB_PATH at all, as /LINKS/bin's was
-    not on mac2 (look 153334) -- it fails, and queues nothing."""
+    not on one Mac -- it fails, and queues nothing. A WATCH_SEND that is no
+    command is refused where it is read."""
     ai = t.dir / "ai" / "my-ai"
     ai.parent.mkdir()
     ai.write_text('#!/bin/sh\nd=$(dirname "$0")\n[ -e "$d/busy" ] && { echo "the watcher is busy" >&2; exit 1; }\n'
-                  '[ "$1 $3 $4" = "send --as app my-little-snitch" ] || { echo "called: $*" >&2; exit 2; }\n'
+                  '[ "$1 $2 $3 $4 $5 $6" = "send py/my-little-snitch --type bugfix --as app my-little-snitch" ] '
+                  '|| { echo "called: $*" >&2; exit 2; }\n'
                   '[ "$(pwd)" = / ] || { echo "run from $(pwd), not /" >&2; exit 3; }\n'
-                  'printf \'%s %s\\n\' "$2" "$5" >> "$d/posts.log"\n')
+                  'printf \'%s\\n\' "$7" >> "$d/posts.log"\n')
     ai.chmod(0o755)
-    t.extra = f'MY_AI="my-ai"\nJOB_PATH="{ai.parent}"\n'
+    t.extra = f'JOB_PATH="{ai.parent}"\n'
     rc, _, errs = t.run(["--test-send"])
     posted = (ai.parent / "posts.log").read_text() if (ai.parent / "posts.log").exists() else ""
-    t.check(rc == 0 and posted.startswith("watcher ") and "test message" in posted and "[rc 0]" in errs,
-            f"one message to WATCH_TO, found on JOB_PATH, rc beside it: {posted!r} {errs}")
+    t.check(rc == 0 and "test message" in posted and "[rc 0]" in errs,
+            f"one message by the default WATCH_SEND, found on JOB_PATH, rc beside it: {posted!r} {errs}")
     (ai.parent / "busy").write_text("")
     rc, _, errs = t.run(["--test-send"])
     t.check(rc == 1 and "the watcher is busy" in errs and "ERROR" in errs
             and not read_state(t.dir / "state" / WATCH_QUEUE), f"refused: an error, nothing queued: {errs}")
-    t.extra = f'MY_AI="my-ai"\nJOB_PATH="{t.dir}/nowhere"\n'
+    t.extra = f'JOB_PATH="{t.dir}/nowhere"\n'
     rc, _, errs = t.run(["--test-send"])
     t.check(rc == 1 and "no my-ai on JOB_PATH" in errs, f"my-ai not on JOB_PATH: an error naming it: {errs}")
+    for bad, code in (('""', "00075"), ("\"my-ai 'unclosed\"", "00074")):
+        t.extra = f'WATCH_SEND={bad}\n'
+        rc, _, errs = t.run(["--test-send"])
+        t.check(rc != 0 and f"ERROR {code}" in errs and "WATCH_SEND" in errs, f"WATCH_SEND={bad}: refused: {errs}")
 
 
 def t_install_watch(t: T) -> None:
@@ -3446,16 +3910,24 @@ def t_install_watch(t: T) -> None:
             f'JOB_PATH="{t.dir}/jobbin"\nWATCH_LOG="{log}"\n')
     t.extra = base + 'WATCH_SSH_HOST="server"\n'
     plist = t.dir / "LD" / "org.test.mls_watch.plist"
+    held = t.dir / "LD" / "org.test.mls_held.plist"
     n = len(t.rules())
     rc, out, errs = t.run(["--install"])
-    t.check(rc == 0 and out.count("[FIX]") == 3 and not plist.exists() and len(t.rules()) == n
-            and "3 to fix" in errs, f"shown, nothing changed: {out} {errs}")
+    t.check(rc == 0 and out.count("[FIX]") == 4 and not plist.exists() and not held.exists() and len(t.rules()) == n
+            and "4 to fix" in errs, f"shown, nothing changed: {out} {errs}")
     rc, out, errs = t.run(["--install", "go"])
     job = cast(Dict[str, object], plistlib.loads(plist.read_bytes())) if plist.exists() else {}
     t.check(rc == 0 and job.get("Label") == "org.test.mls_watch"
             and job.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "watch"]
             and job.get("StartInterval") == 60 and job.get("EnvironmentVariables") == {"PATH": f"{t.dir}/jobbin"},
             f"the job: {job} {errs}")
+    hjob = cast(Dict[str, object], plistlib.loads(held.read_bytes())) if held.exists() else {}
+    t.check(hjob.get("Label") == "org.test.mls_held"
+            and hjob.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "held"]
+            and hjob.get("KeepAlive") is True and "StartInterval" not in hjob and hjob.get("ThrottleInterval") == 60
+            and hjob.get("EnvironmentVariables") == {"PATH": f"{t.dir}/jobbin"}
+            and hjob.get("StandardErrorPath") == str(log) and OWNER_STAMP in held.read_text(),
+            f"the held job: kept running, restarted at most once per WATCH_INTERVAL: {hjob}")
     t.check("bootstrap system" in (t.dir / "lc.log").read_text() and log.parent.is_dir(), f"loaded, the log folder made: {errs}")
     lines = plist.read_text().splitlines() if plist.exists() else []
     at = next((i for i, ln in enumerate(lines) if ln.startswith("<!DOCTYPE")), -9)
@@ -3469,15 +3941,132 @@ def t_install_watch(t: T) -> None:
             f"the rule for the messages, for anyone, no twin: {added}")
     rc, out, errs = t.run(["--install", "go"])
     t.check(rc == 0 and "[FIX]" not in out and "nothing to fix" in errs and len(t.rules()) == n + 1
-            and (t.dir / "lc.log").read_text().count("bootstrap") == 1, f"a second go finds nothing: {out} {errs}")
+            and (t.dir / "lc.log").read_text().count("bootstrap") == 2, f"a second go finds nothing: {out} {errs}")
     plist.write_bytes(job_body(plist.read_bytes()))
     rc, out, errs = t.run(["--install", "go"])
     t.check(rc == 0 and "owner comment is missing" in out and OWNER_STAMP in plist.read_text()
-            and (t.dir / "lc.log").read_text().count("bootstrap") == 1,
-            f"a job without the comment (server's first install) gets it, not reloaded: {out} {errs}")
+            and (t.dir / "lc.log").read_text().count("bootstrap") == 2,
+            f"a job without the comment (a first install) gets it, not reloaded: {out} {errs}")
     t.extra = base + 'WATCH_INTERVAL="120"\n'
     rc, out, errs = t.run(["--install"])
-    t.check(rc == 0 and "differs from this build's" in out and "none needed" in out, f"another interval; no host: {out}")
+    t.check(rc == 0 and out.count("differs from this build's") == 2 and "none needed" in out,
+            f"another interval, both jobs; no host: {out}")
+
+
+def t_held_sends_each_program_once(t: T) -> None:
+    """held, as the job, reads `log stream --level debug` on Little Snitch
+    Agent: each pid lookup -- the real case: one Mac, 2026-11-16, a new copy
+    of curl held at an alert, looked up at 13:16:38.972 -- is sent once per
+    program by WATCH_SEND as 'HELD <program> (pid N) at an alert since
+    HH:MM:SS -- <its connections>', the program found by its pid and its
+    connections by lsof while it waits; only a lookup an alert's panel line
+    follows counts; a lookup of the same pid again is not sent again, one
+    whose process is gone is '?'. A stream with no lookup -- an hour with no
+    alert -- sends no HELD line.
+    When the stream ends, held fails and says so, once per WATCH_REPEAT. A
+    send runs under the queue's lock, which watch shares. At a terminal it
+    only shows."""
+    global _attended
+    ai = t.dir / "my-ai"
+    ai.write_text("#!/usr/bin/env python3\n"
+                  "import fcntl, os, sys\n"
+                  "d = os.path.dirname(os.path.abspath(__file__))\n"
+                  "with open(os.path.join(d, 'state', 'watch.queue.lock'), 'a') as f:\n"
+                  "    try:\n"
+                  "        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                  "        mark = 'UNLOCKED '\n"
+                  "    except BlockingIOError:\n"
+                  "        mark = ''\n"
+                  "open(os.path.join(d, 'posts.log'), 'a').write(mark + sys.argv[1] + '\\n')\n")
+    ai.chmod(0o755)
+    log = t.dir / "log"
+    log.write_text("#!/usr/bin/env python3\n"
+                   "import os, sys\n"
+                   "d = os.path.dirname(os.path.abspath(__file__))\n"
+                   "if sys.argv[1:] != ['stream', '--level', 'debug', '--style', 'compact', '--predicate',\n"
+                   "                    'process == \"Little Snitch Agent\"']:\n"
+                   "    print('called: ' + ' '.join(sys.argv[1:])); sys.exit(64)\n"
+                   "sys.stdout.write(open(os.path.join(d, 'stream.txt')).read())\n")
+    log.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{log}"\n'
+    held = subprocess.Popen(["/bin/sleep", "60"])
+    done = subprocess.Popen(["/usr/bin/true"])
+    done.wait()
+    # lsof as on one Mac, 2026-12-09 14:43 (look step 143513): the held program's connection is ESTABLISHED;
+    # beside it an incoming one, on a port the program listens on
+    lsof = t.dir / "lsof"
+    lsof.write_text("#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "a = sys.argv[1:]\n"
+                    "if len(a) != 8 or a[:4] != ['-a', '-n', '-P', '-p'] or a[5:] != ['-i', '-F', 'PnT']:\n"
+                    "    print('called: ' + ' '.join(a)); sys.exit(64)\n"
+                    f"if a[4] != '{held.pid}':\n"
+                    "    sys.exit(1)\n"
+                    f"print('p{held.pid}\\nf5\\nPTCP\\nn203.0.113.252:63742->104.20.26.136:443\\nTST=ESTABLISHED\\n'\n"
+                    "      'f6\\nPTCP\\nn*:18229\\nTST=LISTEN\\nf7\\nPUDP\\nn*:18229\\n'\n"
+                    "      'f8\\nPTCP\\nn203.0.113.252:18229->203.0.113.167:50000\\nTST=ESTABLISHED\\nTQR=0')\n")
+    lsof.chmod(0o755)
+    t.extra += f'LSOF="{lsof}"\n'
+    other = subprocess.Popen(["/bin/sleep", "60"])
+    agent = "Little Snitch Agent[3345:1c2d3]"
+    lookup = '_LSCopyMatchingApplications() 0x0 {{"pid"={pid}}}'
+    noise = (f'Filtering the log data using "process == \\"Little Snitch Agent\\""\n'
+             f"Timestamp               Ty Process[PID:TID]\n"
+             f"2026-11-16 13:16:38.100 Df {agent} [com.obdev.littlesnitch:agent] connection update\n")
+    # the real case, one Mac, 2026-12-09: the alert's own lookup at 07:33:09, then syncthing's at 07:33:16
+    # with no panel after it -- sent as HELD too; a lookup counts only when an alert's panel follows it
+    alert = (noise
+             + f"2026-11-16 13:16:38.972 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+             + lookup.format(pid=held.pid) + "\n"
+             + f"2026-11-16 13:16:38.990 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+             + lookup.format(pid=held.pid) + "\n"
+             + f"2026-11-16 13:16:39.105 E  {agent} [com.obdev.littlesnitch:agent] LSAEventForwardingPanel\n"
+             + f"2026-11-16 13:16:45.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+             + lookup.format(pid=other.pid) + "\n"
+             + f"2026-11-16 13:20:01.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+             + lookup.format(pid=done.pid) + "\n"
+             + f"2026-11-16 13:20:01.480 I  {agent} [com.apple.AppKit:Window] Window <LSAConnectionAlertPanel: "
+               "0x7f8> ordered front\n")
+    stream = t.dir / "stream.txt"
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    old = _attended
+    _attended = lambda: False
+    try:
+        stream.write_text(alert, encoding="utf-8")
+        rc, out, errs = t.run(["held"])
+        # the stream's day, 2026-11-16, is not the day the line goes out: the time names it
+        want = [f"{SCRIPT_NAME}@{_host()}: HELD sleep (pid {held.pid}) at an alert since 2026-11-16 13:16:38 -- "
+                f"out tcp 104.20.26.136:443, in tcp 203.0.113.167:50000 -- needs a rule from the tool that owns it",
+                f"{SCRIPT_NAME}@{_host()}: HELD ? (pid {done.pid}) at an alert since 2026-11-16 13:20:01 -- "
+                f"no connection seen by lsof -- needs a rule from the tool that owns it"]
+        t.check(posts()[:2] == want, f"each program once, its time the lookup's, its connections lsof's, a gone one "
+                                     f"'?', a lookup with no alert's panel after it not sent: {posts()} {errs}")
+        t.check(len(posts()) == 3 and "cannot watch alerts -- " in posts()[2] and "ended [rc 0]" in posts()[2]
+                and "LSAConnectionAlertPanel" in posts()[2] and rc == 1 and "ERROR 00073" in errs and out == "",
+                f"the stream's end: an error, sent: {posts()} {errs}")
+        t.check(not any(p.startswith("UNLOCKED") for p in posts()), f"each send under the queue's lock: {posts()}")
+        stream.write_text(noise * 3, encoding="utf-8")
+        rc, _, errs = t.run(["held"])
+        t.check(rc == 1 and len(posts()) == 3, f"no alert: no HELD line; the end not said again: {posts()} {errs}")
+        _attended = lambda: True
+        stream.write_text(alert, encoding="utf-8")
+        rc, out, errs = t.run(["held"])
+        t.check(rc == 1 and out.splitlines() == want and len(posts()) == 3, f"at a terminal: shown, not sent: {out}")
+        log.write_text("#!/bin/sh\necho 'log: Must be admin to run streaming' >&2\nexit 64\n")
+        _attended = lambda: False
+        write_state(t.dir / "state" / HELD_FAILED, [str(time.time() - 2 * 86400)])
+        rc, _, errs = t.run(["held"])
+        t.check(rc == 1 and len(posts()) == 4 and "ended [rc 64]: log: Must be admin to run streaming" in posts()[3],
+                f"a stream that fails, after WATCH_REPEAT: said again, with log's own words: {posts()} {errs}")
+    finally:
+        _attended = old
+        for proc in (held, other):
+            proc.kill()
+            proc.wait()
 
 
 def t_remove_and_cleanup(t: T) -> None:
@@ -3520,7 +4109,7 @@ def t_log(t: T) -> None:
 
 
 def t_log_by_name(t: T) -> None:
-    # server, 2026-10-31: `log aria2c` resolved to the Homebrew install on $PATH,
+    # Seen 2026-10-31: `log aria2c` resolved to the Homebrew install on $PATH,
     # and found 0 lines of another install's aria2c that the log had.
     head = TRAFFIC.split("\n", 1)[0]
     (t.dir / "traffic.csv").write_text(f"""{head}
@@ -3542,7 +4131,7 @@ def t_log_by_name(t: T) -> None:
 
 
 def t_log_rule_form(t: T) -> None:
-    # mac1, 2026-11-03: log-traffic gave 13 rows as
+    # Seen 2026-11-03: log-traffic gave 13 rows as
     # "path.opt/homebrew/Cellar/python@3.15/*/.../MacOS/Python", and `log
     # /opt/homebrew/bin/python3` -- that very program -- matched none of them.
     head = TRAFFIC.split("\n", 1)[0]
@@ -3557,7 +4146,7 @@ def t_log_rule_form(t: T) -> None:
 
 
 def t_log_ignores_case(t: T) -> None:
-    # mac1, 2026-11-03: `log python --denied` said 0 lines, while every Python
+    # Seen 2026-11-03: `log python --denied` said 0 lines, while every Python
     # connects as .../Python.app/Contents/MacOS/Python -- a zero that proved nothing.
     head = TRAFFIC.split("\n", 1)[0]
     app = f"{t.cellar}/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"
@@ -3574,7 +4163,7 @@ def t_log_ignores_case(t: T) -> None:
 
 
 def t_log_shows_parent(t: T) -> None:
-    # my-mail, 2026-11-13: its server step's answer to "no answer" is `log Python
+    # my-mail, 2026-11-13: its step's answer to "no answer" is `log Python
     # --denied`, to see what Little Snitch calls a python3 started by
     # my-rollout -> su -> dash -- a name the line never showed.
     head = TRAFFIC.split("\n", 1)[0]
@@ -3593,6 +4182,13 @@ def t_log_shows_parent(t: T) -> None:
             f"no parent, none shown; -V adds the uid: {out}")
     _, out, _ = t.run(["log", "other.example"])
     t.check("uid" not in out, f"the uid only with -V: {out}")
+
+
+def t_errors_have_unique_codes(t: T) -> None:
+    source = Path(__file__).read_text(encoding="utf-8")
+    codes = Counter(re.findall(r'(?:\berr\("|OUT\.error\(f"ERROR )([0-9]{5})\b', source))
+    for code, count in sorted(codes.items()):
+        t.check(count == 1, f"error code {code} names {count} source lines")
 
 
 def t_refusals(t: T) -> None:
@@ -3760,11 +4356,29 @@ def t_version(t: T) -> None:
             out.getvalue())
 
 
+def t_stubs_run_when_python_is_a_script(t: T) -> None:
+    """my-rollout's copy test names its shim -- a /bin/sh script that execs python3 -- as sys.executable; the
+    stubs still run then: `list` still reads the stub's rules (2026-12-08, 36 of 45 failed with 'Exec format
+    error')."""
+    shim = t.dir / "shim" / "python3"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nexec "{os.path.realpath(sys.executable)}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    real, sys.executable = sys.executable, str(shim)
+    (t.dir / "u").mkdir()
+    try:
+        u = T(t.dir / "u")
+    finally:
+        sys.executable = real
+    rc, out, errs = u.run(["list"])
+    t.check(rc == 0 and len(out.splitlines()) == 5, f"the stub's five rules: rc {rc}, {out!r} {errs!r}")
+
+
 TESTS: Final[List[Callable[[T], None]]] = [
-    t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_test_send, t_install_watch, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_test_send, t_install_watch, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
-    t_ctrl_c, t_version,
+    t_errors_have_unique_codes, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
 ]
 
 
