@@ -1307,8 +1307,11 @@ def code_identity(p: Program) -> Optional[str]:
     process or as via: `identifier.APPLE/<Identifier>` for an Apple platform
     binary (/usr/bin/curl: com.apple.curl), `identifier.<TEAM>/<Identifier>`
     for one signed with a Developer ID, TEAM its TeamIdentifier -- and None
-    for an unsigned or ad-hoc signed one (Homebrew's builds): no team."""
+    for an unsigned or ad-hoc signed one (Homebrew's builds): no team -- and
+    for a '*' path that matches no file: nothing there is signed."""
     files = glob.glob(p.path) if "*" in p.path else [p.path]
+    if not files:
+        return None
     try:
         cs = subprocess.run([_codesign, "-dv", files[0]], capture_output=True, text=True,
                             stdin=subprocess.DEVNULL, timeout=10).stderr
@@ -3914,6 +3917,34 @@ def t_watch_removed_deny(t: T) -> None:
         _attended = old
 
 
+def t_watch_glob_matching_nothing(t: T) -> None:
+    """A '*' path that matches no file has no code identity, so an
+    'identifier.' rule does not name it -- horse 2026-12-17, -Q watch as the
+    job (trace 143346.49754, 1.6 b8a458c): code_identity took files[0] of an
+    empty glob, and watch died on IndexError every minute for 17 days."""
+    global _attended
+    _identities.pop("/nonexistent/*/bin/x", None)
+    t.check(not names_program("identifier.APPLE/com.apple.curl", "/nonexistent/*/bin/x"), "a glob of nothing named")
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    t.model(t.rules() + [{"action": "deny", "process": "identifier.APPLE/com.apple.curl", "remote-domains": "evil.example"}])
+    header = TRAFFIC.splitlines()[0]
+    when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},1.2.3.4,files.example.org,6,443,1,1,0,0,'
+                                       f'"{t.cellar}/gone/*/bin/gone",\n', encoding="utf-8")
+    old = _attended
+    _attended = lambda: False
+    try:
+        rc, _, errs = t.run(["watch"])
+    finally:
+        _attended = old
+    posts = (t.dir / "posts.log").read_text() if (t.dir / "posts.log").exists() else ""
+    t.check(rc == 0 and "DENIED gone -> files.example.org:443" in posts, f"watch runs, the denial sent: [rc {rc}] {posts!r} {errs}")
+
+
 def t_watch_names_the_failing_step(t: T) -> None:
     """A bug in watch's matching is named as the matching, not as the export
     that ended before it -- horse 2026-12-17, -Q watch as the job (trace
@@ -4588,7 +4619,7 @@ def t_stubs_run_when_python_is_a_script(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_names_the_failing_step, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
 ]
