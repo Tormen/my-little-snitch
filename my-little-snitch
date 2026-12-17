@@ -159,6 +159,13 @@ LAUNCHCTL="launchctl"
 WATCH_INTERVAL="60"
 JOB_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 WATCH_LOG="$LOG_BASE_DIR/$USER/my-little-snitch.log"
+## my-load, whose CPU budget both jobs wait in -- a path, or a name found on
+## JOB_PATH: --install writes them as `watch --cpu-budget` and `held
+## --cpu-budget`, which start as `MY_LOAD run --cores 0 --priority 9
+## "my-little-snitch <verb>" -- my-little-snitch ... <verb>`: a job waits only
+## while the budget is overrun or a run of priority 9+ is ahead. "": no
+## budget, the jobs start at once
+MY_LOAD="my-load"
 
 ## the defaults of -Q / -V / -D ("1" = on)
 QUIET=""
@@ -189,6 +196,7 @@ class Settings:
     watch_interval: int         # seconds
     job_path: str
     watch_log: Path
+    my_load: str
     quiet: bool
     vrb: bool
     dbg: bool
@@ -430,7 +438,7 @@ def load_settings(override: Optional[str]) -> Settings:
         watch_ssh_host=names["WATCH_SSH_HOST"], apple_log=names["APPLE_LOG"], lsof=names["LSOF"], launchd_prefix=names["LAUNCHD_PREFIX"],
         launchd_daemon_dir=Path(names["LAUNCHD_DAEMON_DIR"]), launchctl=names["LAUNCHCTL"],
         watch_interval=seconds_of(names["WATCH_INTERVAL"] + "s", "WATCH_INTERVAL", where),
-        job_path=names["JOB_PATH"], watch_log=Path(names["WATCH_LOG"]),
+        job_path=names["JOB_PATH"], watch_log=Path(names["WATCH_LOG"]), my_load=names["MY_LOAD"],
         quiet=_flag(names["QUIET"], "QUIET", where), vrb=_flag(names["VRB"], "VRB", where),
         dbg=_flag(names["DBG"], "DBG", where))
 
@@ -2311,6 +2319,40 @@ def _self_path() -> str:
     return os.path.abspath(sys.argv[0])
 
 
+_execv: Callable[[str, List[str]], NoReturn] = os.execv    # the test replaces it
+
+
+def enter_cpu_budget(s: Settings, verb: str, argv: Sequence[str]) -> None:
+    """--cpu-budget: become `MY_LOAD run --cores 0 --priority 9 "<tool> VERB"
+    -- <this tool> ARGV`, the same pid, so the job waits only while my-load's
+    CPU budget is overrun or a run of priority 9+ is ahead. Returns -- the
+    job then runs at once -- when MY_LOAD is "", and with a WARNING when it
+    cannot be run or its `budget` does not answer: a broken my-load never
+    stops a job."""
+    if not s.my_load:
+        OUT.det(f'    > MY_LOAD is "" -- {verb} --cpu-budget: started at once')
+        return
+    exe = shutil.which(s.my_load)
+    why = "" if exe else f"cannot run {s.my_load}: not found (a path, or a name on PATH {os.environ.get('PATH', '')})"
+    if exe:
+        try:
+            p = subprocess.run([exe, "budget"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            if p.returncode != 0:
+                why = f"`{exe} budget` rc {p.returncode}: " + ((p.stderr + p.stdout).strip().splitlines() or ["no output"])[-1]
+        except subprocess.TimeoutExpired:
+            why = f"`{exe} budget` gave no answer within 30s"
+        except OSError as e:
+            why = f"cannot run {exe}: {e.strerror or e}"
+    if why or exe is None:
+        OUT.warn(f"{verb} --cpu-budget: started at once, outside my-load's CPU budget -- {why}")
+        return
+    cmd = [exe, "run", "--cores", "0", "--priority", "9", f"{SCRIPT_NAME} {verb}", "--", _self_path(), *argv]
+    OUT.det(f"    > waiting in my-load's CPU budget: {shlex.join(cmd)}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _execv(exe, cmd)
+
+
 def watch_rule_args(s: Settings) -> Optional[List[str]]:
     """The allow command for the watch's messages by ssh to WATCH_SSH_HOST:
     the job's python3 (found on JOB_PATH, as launchd runs it) via ssh, port
@@ -2357,7 +2399,7 @@ def check_job(s: Settings, verb: str, when: Mapping[str, object], how: str) -> O
     label = f"{s.launchd_prefix}_{verb}"
     plist = s.launchd_daemon_dir / f"{label}.plist"
     job = plistlib.dumps({
-        "Label": label, "ProgramArguments": [_self_path(), "-Q", verb], **when,
+        "Label": label, "ProgramArguments": [_self_path(), "-Q", verb, *(["--cpu-budget"] if s.my_load else [])], **when,
         "EnvironmentVariables": {"PATH": s.job_path},
         "StandardOutPath": str(s.watch_log), "StandardErrorPath": str(s.watch_log),
     })
@@ -2590,12 +2632,18 @@ TRAFFIC
                        once by WATCH_SEND, like watch; at a terminal it only
                        shows, until Ctrl-C. When the stream ends it says so,
                        once per WATCH_REPEAT, and launchd starts it again
+  watch|held --cpu-budget   how their jobs start: as `MY_LOAD run --cores 0
+                       --priority 9 "my-little-snitch <verb>" -- ...`, waiting
+                       only while my-load's CPU budget is overrun or a run of
+                       priority 9+ is ahead; at once, with a WARNING, when
+                       my-load does not answer; at once when MY_LOAD is ""
 
 ADMIN
   diag roundtrip [go]  export, restore unchanged, compare -- needed once
   diag events [--since 10m]   Little Snitch's own messages
   --install [go]       the watch job (a LaunchDaemon, every WATCH_INTERVAL
-                       s), the held job (one, kept running), their state and
+                       s), the held job (one, kept running), both with
+                       --cpu-budget unless MY_LOAD is "", their state and
                        log directories, and the rule for their messages;
                        shows what is missing, go sets it up
   --test-send          one test line by exactly watch's path (WATCH_SEND,
@@ -2714,6 +2762,11 @@ def run(argv: Sequence[str]) -> int:
     OUT.vrb = OUT.dbg_on or (c.vrb if c.vrb is not None else s.vrb)
     OUT.quiet = (c.quiet if c.quiet is not None else s.quiet) and not OUT.vrb   # -V beats -Q
     install_completion()
+    if "--cpu-budget" in c.args:
+        if c.command not in ("watch", "held"):
+            err("00076", f"--cpu-budget goes with watch and held (their jobs), not {c.command}")
+        c.args = [a for a in c.args if a != "--cpu-budget"]
+        enter_cpu_budget(s, c.command, [a for a in argv if a != "--cpu-budget"])
     if c.command == "list":
         return cmd_list(s, c.args)
     if c.command in ("allow", "deny"):
@@ -2763,6 +2816,7 @@ _{SCRIPT_NAME.replace('-', '_')}() {{
     remove|cleanup|upgrade|--install) _values argument go ;;
     log) _arguments '1:program:_command_names' '--since[since]:time:(30m 1h 6h 1d 7d)' '--denied[denied only]' ;;
     diag) _values check roundtrip events ;;
+    watch|held) _arguments "--cpu-budget[wait in MY_LOAD's CPU budget first]" ;;
   esac
 }}
 _{SCRIPT_NAME.replace('-', '_')} "$@"
@@ -3923,12 +3977,12 @@ def t_install_watch(t: T) -> None:
     rc, out, errs = t.run(["--install", "go"])
     job = cast(Dict[str, object], plistlib.loads(plist.read_bytes())) if plist.exists() else {}
     t.check(rc == 0 and job.get("Label") == "org.test.mls_watch"
-            and job.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "watch"]
+            and job.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "watch", "--cpu-budget"]
             and job.get("StartInterval") == 60 and job.get("EnvironmentVariables") == {"PATH": f"{t.dir}/jobbin"},
             f"the job: {job} {errs}")
     hjob = cast(Dict[str, object], plistlib.loads(held.read_bytes())) if held.exists() else {}
     t.check(hjob.get("Label") == "org.test.mls_held"
-            and hjob.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "held"]
+            and hjob.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "held", "--cpu-budget"]
             and hjob.get("KeepAlive") is True and "StartInterval" not in hjob and hjob.get("ThrottleInterval") == 60
             and hjob.get("EnvironmentVariables") == {"PATH": f"{t.dir}/jobbin"}
             and hjob.get("StandardErrorPath") == str(log) and OWNER_STAMP in held.read_text(),
@@ -3956,6 +4010,77 @@ def t_install_watch(t: T) -> None:
     rc, out, errs = t.run(["--install"])
     t.check(rc == 0 and out.count("differs from this build's") == 2 and "none needed" in out,
             f"another interval, both jobs; no host: {out}")
+    t.extra = base + 'MY_LOAD=""\n'
+    rc, out, errs = t.run(["--install", "go"])
+    job = cast(Dict[str, object], plistlib.loads(plist.read_bytes()))
+    hjob = cast(Dict[str, object], plistlib.loads(held.read_bytes()))
+    t.check(rc == 0 and job.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "watch"]
+            and hjob.get("ProgramArguments") == [os.path.abspath(sys.argv[0]), "-Q", "held"],
+            f'MY_LOAD "": both jobs without --cpu-budget: {job} {hjob} {errs}')
+
+
+def t_cpu_budget(t: T) -> None:
+    """watch --cpu-budget (its job's start) becomes `MY_LOAD run --cores 0
+    --priority 9 "my-little-snitch watch" -- <this tool> ... watch`, the same
+    pid, once MY_LOAD's `budget` answers -- the real case: one Mac,
+    2026-12-14 18:39, load 47 on 18 cores, two test suites at once; the job
+    waits only while the budget is overrun or a priority-9+ run is ahead. A
+    my-load that fails (`budget` ERROR 048 there, 2026-12-17) or is not found
+    starts it at once with a WARNING; MY_LOAD "" at once, silently. Another
+    command refuses --cpu-budget."""
+    global _execv, _attended
+    t.passed_roundtrip()
+    (t.dir / "traffic.csv").write_text(TRAFFIC.splitlines()[0] + "\n", encoding="utf-8")
+    ml = t.dir / "my-load"
+    ml.write_text('#!/bin/sh\nd=$(dirname "$0")\necho "$*" >> "$d/ml.log"\n'
+                  '[ -e "$d/ml-fails" ] && { echo "ERROR 048 cannot read the tickets folder" >&2; exit 1; }\nexit 0\n')
+    ml.chmod(0o755)
+    execd: List[List[str]] = []
+
+    class Execd(BaseException):
+        pass
+
+    def fake_execv(path: str, args: List[str]) -> NoReturn:
+        execd.append([path, *args])
+        raise Execd()
+
+    def calls() -> List[str]:
+        f = t.dir / "ml.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def start(*argv: str) -> Tuple[int, str]:
+        """rc and stderr of the tool; rc -1 once it exec'd."""
+        try:
+            rc, _, errs = t.run(list(argv))
+            return rc, errs
+        except Execd:
+            return -1, "exec'd"
+
+    old = (_execv, _attended)
+    _execv, _attended = fake_execv, (lambda: True)
+    try:
+        t.extra = f'MY_LOAD="{ml}"\n'
+        start("watch", "--cpu-budget")
+        t.check(execd == [[str(ml), str(ml), "run", "--cores", "0", "--priority", "9", f"{SCRIPT_NAME} watch", "--",
+                           os.path.abspath(sys.argv[0]), "--config", str(t.config()), "watch"]] and calls() == ["budget"],
+                f"becomes my-load run, the same verb without --cpu-budget, after one `budget`: {execd} {calls()}")
+        execd.clear()
+        (t.dir / "ml-fails").write_text("")
+        rc, errs = start("watch", "--cpu-budget")
+        t.check(rc == 0 and not execd and "WARNING" in errs and "started at once, outside my-load's CPU budget" in errs
+                and "rc 1: ERROR 048 cannot read the tickets folder" in errs, f"budget fails: at once, said with its rc and line: {errs}")
+        for missing in (f"{t.dir}/none", "my-load"):
+            t.extra = f'MY_LOAD="{missing}"\n'
+            rc, errs = start("watch", "--cpu-budget")
+            t.check(rc == 0 and not execd and "WARNING" in errs and f"cannot run {missing}: not found" in errs,
+                    f"MY_LOAD {missing} not found: at once, said: {errs}")
+        t.extra = 'MY_LOAD=""\n'
+        rc, errs = start("watch", "--cpu-budget")
+        t.check(rc == 0 and not execd and "WARNING" not in errs, f'MY_LOAD "": at once, nothing said: {errs}')
+        rc, errs = start("list", "--cpu-budget")
+        t.check(rc != 0 and "ERROR 00076" in errs and not execd, f"list --cpu-budget: refused: {errs}")
+    finally:
+        _execv, _attended = old
 
 
 def t_held_sends_each_program_once(t: T) -> None:
@@ -4416,7 +4541,7 @@ def t_stubs_run_when_python_is_a_script(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_test_send, t_install_watch, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
 ]

@@ -288,13 +288,13 @@ Each job carries, after its DOCTYPE, the owner comment my-rollout reads
 (`<!-- installed by my-little-snitch install (root) on <host>, ...: generated,
 build <id> -->`); a job without it is rewritten, not reloaded:
 
-- the LaunchDaemon `<LAUNCHD_PREFIX>_watch`: `my-little-snitch -Q watch` as
-  it was called (the farm's link), every `WATCH_INTERVAL` seconds (default
-  60), with `JOB_PATH` (launchd's own PATH would find Apple's python3), its
-  output into `WATCH_LOG`;
-- the LaunchDaemon `<LAUNCHD_PREFIX>_held`: `my-little-snitch -Q held`, kept
-  running (started again at most once per `WATCH_INTERVAL`), with the same
-  `JOB_PATH` and `WATCH_LOG`;
+- the LaunchDaemon `<LAUNCHD_PREFIX>_watch`: `my-little-snitch -Q watch
+  --cpu-budget` as it was called (the farm's link), every `WATCH_INTERVAL`
+  seconds (default 60), with `JOB_PATH` (launchd's own PATH would find Apple's
+  python3), its output into `WATCH_LOG`;
+- the LaunchDaemon `<LAUNCHD_PREFIX>_held`: `my-little-snitch -Q held
+  --cpu-budget`, kept running (started again at most once per
+  `WATCH_INTERVAL`), with the same `JOB_PATH` and `WATCH_LOG`;
 - `BACKUP_DIR` and the folder of `WATCH_LOG`;
 - the Little Snitch rule for the watch's messages where they leave the
   machine: with `WATCH_SSH_HOST` set (my-ai's session host, seen from here),
@@ -302,6 +302,15 @@ build <id> -->`); a job without it is rewritten, not reloaded:
   runs the ssh as its session user, whom only my-ai knows, so the rule keeps
   no copy of that user. Where my-ai stays on the machine (`WATCH_SSH_HOST=""`,
   the session host itself) it uses no network: no rule.
+
+`--cpu-budget` makes a job wait in my-load's CPU budget: once `MY_LOAD budget`
+answers, the job becomes, in the same pid, `MY_LOAD run --cores 0 --priority 9
+"my-little-snitch watch" -- my-little-snitch ... watch` (`held` alike), which
+waits only while the budget is overrun or a run of priority 9 or more is ahead,
+never behind a test suite that merely asked first; `my-load budget -V` lists
+it while it runs. A my-load that is not found or does not answer starts the
+job at once with a WARNING in `WATCH_LOG`: a broken my-load never stops the
+watch. `MY_LOAD=""` writes the jobs without the flag.
 
       # my-little-snitch --install
       [ ok ] job eu.example.my-little-snitch_watch: every 60 s, as root
@@ -388,7 +397,8 @@ version folder as `*`); `log` shows and matches them as paths.
 `PROGRAM_PATH`; for `watch` `WATCH_SEND`, `WATCH_REPEAT`, `WATCH_SILENT`,
 `WATCH_SSH_HOST`; for `held` `APPLE_LOG`, `LSOF`; for `--install` `LAUNCHD_PREFIX`,
 `LAUNCHD_DAEMON_DIR`, `LAUNCHCTL`, `WATCH_INTERVAL`, `JOB_PATH`, `WATCH_LOG`
-(default `$LOG_BASE_DIR/<user>/my-little-snitch.log`); `QUIET`/`VRB`/`DBG`.
+(default `$LOG_BASE_DIR/<user>/my-little-snitch.log`), `MY_LOAD` (default
+`my-load`, found on `JOB_PATH`); `QUIET`/`VRB`/`DBG`.
 A value that differs per machine (`WATCH_SSH_HOST`: empty on the session
 host) goes into that machine's own file, read after the global one. Search order, first found wins:
 `$MY_LITTLE_SNITCH_CONFIG`, `--config <FILE>`,
