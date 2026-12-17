@@ -260,6 +260,12 @@ within seconds).
 
       my-little-snitch@server: watch failed -- ERROR 00071 [70]: unexpected IndexError while matching the denied connections against the rules -- the trace: /tmp/my-little-snitch.2026-12-17_143346.49754.trace
       my-little-snitch@server: watch recovered -- 1312 run(s) failed since 2026-11-30 15:48:02: ERROR 00071 [70]: unexpected IndexError while matching the denied connections against the rules
+- **A program deleted since its denial** is still matched by a deny rule
+  naming its code identity: codesign reads nothing of a file no longer there,
+  so the watch keeps each signed program's identity it read (`watch.identities`)
+  and goes by that one -- denials read after an app moved or upgraded away,
+  as after a run of failures. A deleted program no run ever read stays
+  reported.
 - **A connection held at an alert is not seen here:** while Little Snitch
   holds it, it is not in the traffic history or Little Snitch's own log, and
   a cancelled alert leaves no row. `held` sees it.

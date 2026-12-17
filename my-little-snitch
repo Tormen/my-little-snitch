@@ -1870,6 +1870,7 @@ WATCH_LAST: Final = "watch.last"         # in BACKUP_DIR: where the last run's r
 WATCH_SEEN: Final = "watch.seen"         # key TAB first TAB sent TAB denied, per connection sent
 WATCH_TRAFFIC: Final = "watch.traffic"   # when a run last read any traffic (epoch)
 WATCH_QUEUE: Final = "watch.queue"       # queued TAB retries TAB line, per message not yet delivered
+WATCH_IDENTITIES: Final = "watch.identities"   # path TAB code identity, per signed program a run read
 # how long WATCH_SEND may take before it counts as not sent: a send past it may still deliver, and the line queued
 # for the next run then arrives twice -- so far above the slowest send seen (my-ai as root on one Mac, 153 s)
 SEND_TIMEOUT: Final = 600
@@ -1908,6 +1909,26 @@ def traffic_rows(s: Settings, start: datetime.datetime) -> List[Dict[str, str]]:
 
 
 _identities: Dict[str, Optional[str]] = {}
+
+
+def recall_identities(path: Path) -> Dict[str, str]:
+    """The code identities earlier runs read, by program path (the state file
+    PATH). A program no longer on disk is named by the one recalled, as
+    codesign reads nothing there: a denial read after its program was moved
+    or upgraded away -- a watch back after failing runs -- is still the
+    identity deny rule's (one Mac 2026-12-17: 'DENIED iStat Menus Menubar ->
+    licensing.istatmenus.app:443 ... -- no deny rule asked for it', denied
+    under iStat Menus 7's old path, read a month later)."""
+    known = dict(line.split("\t", 1) for line in read_state(path) if "\t" in line)
+    _identities.clear()
+    _identities.update({p: i for p, i in known.items() if not (glob.glob(p) if "*" in p else os.path.lexists(p))})
+    return known
+
+
+def keep_identities(path: Path, known: Dict[str, str]) -> None:
+    """KNOWN with what this run read, into the state file PATH."""
+    read = {p: i for p, i in _identities.items() if i and "\t" not in p and "\n" not in p}
+    write_state(path, [f"{p}\t{i}" for p, i in sorted({**known, **read}.items())])
 
 
 def names_program(spec: object, exe: str) -> bool:
@@ -2107,6 +2128,7 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     start = datetime.datetime.fromtimestamp(float(last[0]) if last else now - 2 * s.watch_interval,
                                             datetime.timezone.utc)
     seen: Dict[str, List[str]] = {line.split("\t")[0]: line.split("\t") for line in read_state(s.backup_dir / WATCH_SEEN)}
+    known = recall_identities(s.backup_dir / WATCH_IDENTITIES)
     messages: List[str] = []
     here = f"{SCRIPT_NAME}@{_host()}"
 
@@ -2125,6 +2147,7 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
             return
         deliver(s, messages, now)
         write_state(s.backup_dir / WATCH_SEEN, ["\t".join(v) for v in seen.values()])
+        keep_identities(s.backup_dir / WATCH_IDENTITIES, known)
         write_state(s.backup_dir / WATCH_LAST, [str(now)])
 
     try:
@@ -4025,6 +4048,64 @@ def t_watch_glob_matching_nothing(t: T) -> None:
     t.check(rc == 0 and "DENIED gone -> files.example.org:443" in posts, f"watch runs, the denial sent: [rc {rc}] {posts!r} {errs}")
 
 
+def t_watch_deleted_program(t: T) -> None:
+    """A deny rule by code identity still asks for a denial of its program
+    after the program was deleted: watch recalls the identity an earlier run
+    read. One Mac 2026-12-17 15:40: 'DENIED iStat Menus Menubar ->
+    licensing.istatmenus.app:443 (owner me, 177 denied, 2026-11-17 02:20:00)
+    -- no deny rule asked for it' -- the user's 'identifier.Y93TK974AT/
+    com.bjango.istatmenus.status deny any', the denials under iStat Menus 7's
+    old path, gone when the watch read them after a month of failing runs. A
+    deleted program no run ever read stays reported: nothing tells whose it was."""
+    global _attended
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    menubar = t.dir / "iStat Menus 7" / "iStat Menus Menubar.app" / "Contents" / "MacOS" / "iStat Menus Menubar"
+    bartender = t.dir / "Bartender 6.app" / "Contents" / "MacOS" / "Bartender 6"
+    for prog in (menubar, bartender):
+        prog.parent.mkdir(parents=True)
+        prog.write_text("x")
+    t.signed(str(menubar), "com.bjango.istatmenus.status", "developer-id", "Y93TK974AT")
+    t.model(t.rules() + [{"action": "deny", "process": "identifier.Y93TK974AT/com.bjango.istatmenus.status", "remote": "any"},
+                         {"action": "deny", "process": "identifier.24J875RH8J/com.surteesstudios.Bartender",
+                          "remote-domains": "revenuecat.com"}])
+    header = TRAFFIC.splitlines()[0]
+
+    def traffic(ahead: int) -> None:
+        when = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},1.2.3.4,licensing.istatmenus.app,6,443,1,2,0,0,"{menubar}",\n'
+                                           f'{when},out,{t.uid},1.2.3.5,api.revenuecat.com,6,443,1,1,0,0,"{bartender}",\n',
+                                           encoding="utf-8")
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    old = _attended
+    _attended = lambda: False
+    try:
+        traffic(-2)
+        rc, _, errs = t.run(["watch"])
+        t.check(rc == 0 and len(posts()) == 1 and "DENIED Bartender 6 -> api.revenuecat.com:443" in posts()[0],
+                f"on disk: the Menubar's identity read, its deny asked for it; Bartender 6 unsigned here: {posts()} {errs}")
+        menubar.unlink()                             # iStat Menus moved to /Applications
+        del t.signatures[str(menubar)]               # the real codesign reads nothing of a file not there
+        (t.dir / "codesign.json").write_text(json.dumps(t.signatures), encoding="utf-8")
+        _identities.clear()                          # the job is a new process every run
+        traffic(2)
+        rc, _, errs = t.run(["watch"])
+        t.check(rc == 0 and not any("Menubar" in x for x in posts()),
+                f"deleted: the identity an earlier run read still asked for it: {posts()} {errs}")
+        recalled = read_state(t.dir / "state" / WATCH_IDENTITIES)
+        t.check(f"{menubar}\tidentifier.Y93TK974AT/com.bjango.istatmenus.status" in recalled,
+                f"still recalled after a run that could not read it: {recalled}")
+    finally:
+        _attended = old
+
+
 def t_watch_names_the_failing_step(t: T) -> None:
     """A bug in watch's matching is named as the matching, not as the export
     that ended before it -- one Mac 2026-12-17, -Q watch as the job (trace
@@ -4838,7 +4919,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,
