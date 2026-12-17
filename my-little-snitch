@@ -99,11 +99,17 @@ OUT = Out()
 _phase = "starting"
 
 
-def phase(text: str) -> None:
-    """What the run is doing now -- the Ctrl-C line names it."""
+@contextlib.contextmanager
+def phase(text: str) -> Generator[None, None, None]:
+    """The step a block -- or, as a decorator, a function -- is: the Ctrl-C
+    line and ERROR 00070/00071 name the step that was running. A step that
+    ends hands back the one around it, so a failure after it is never blamed
+    on it; one that fails keeps its name for main to say."""
     global _phase
-    _phase = text
+    outer, _phase = _phase, text
     OUT.dbg(f"phase: {text}")
+    yield
+    _phase = outer
 
 
 # --- 1. config -------------------------------------------------------------
@@ -398,9 +404,9 @@ def command_of(value: str, key: str, where: str) -> Tuple[str, ...]:
     return words
 
 
+@phase("reading the config")
 def load_settings(override: Optional[str]) -> Settings:
     """The config: the defaults, then <FILE>.GLOBAL, then <FILE> on top."""
-    phase("reading the config")
     site = read_site()
     # the site's base and the user it runs as -- never the environment's USER,
     # which sudo -E or a LaunchDaemon may set to someone else
@@ -791,8 +797,8 @@ def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect
     with locked(s):
         # to the microsecond: two changes in one second (an --install's burst) are two backups
         backup = s.backup_dir / f"{datetime.datetime.now():%Y-%m-%d_%H%M%S_%f}.json"
-        phase("exporting the rules (the backup)")
-        model = export_model(s, backup)
+        with phase("exporting the rules (the backup)"):
+            model = export_model(s, backup)
         os.chmod(backup, 0o600)
         OUT.det(f"    > backup: {backup}")
         before = rules_of(model)
@@ -804,15 +810,15 @@ def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect
         try:
             new.write_text(json.dumps(model), encoding="utf-8")
             os.chmod(new, 0o600)
-            phase("exporting again, to see whether a rule moved meanwhile")
-            moved = moved_rules(before, rules_of(export_model(s, check)))
+            with phase("exporting again, to see whether a rule moved meanwhile"):
+                moved = moved_rules(before, rules_of(export_model(s, check)))
             if moved:
                 err("00028", "a rule changed in Little Snitch while this run prepared its change -- "
                              "nothing restored; run it again: " + "; ".join(moved[:3]))
-            phase("restoring the changed rules")
-            littlesnitch(s, "restore-model", "-t", str(new))
-            phase("exporting once more, to check the change")
-            again = export_model(s, check)
+            with phase("restoring the changed rules"):
+                littlesnitch(s, "restore-model", "-t", str(new))
+            with phase("exporting once more, to check the change"):
+                again = export_model(s, check)
             now = rules_of(again)
             wrong = expect(now) + [f"still pinned {show_program(p.process)} {p.kind} {p.ident[:7]}"
                                    for p in unpin if p in pins_of(again)]
@@ -1074,10 +1080,10 @@ def blocks_of(rules: List[Rule], kept: Set[str]) -> Dict[str, Block]:
 
 def load_model(s: Settings) -> Dict[str, object]:
     prepare_dir(s)
-    phase("exporting the rules")
     tmp = s.backup_dir / f".{SCRIPT_NAME}.{os.getpid()}.list.json"
     try:
-        return export_model(s, tmp)
+        with phase("exporting the rules"):
+            return export_model(s, tmp)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -1450,8 +1456,8 @@ def ids_from(args: Sequence[str]) -> List[str]:
         return list(args)
     if sys.stdin.isatty():
         return []
-    phase("reading the IDs on stdin")
-    return [line.split()[0] for line in sys.stdin.read().splitlines() if line.strip()]
+    with phase("reading the IDs on stdin"):
+        return [line.split()[0] for line in sys.stdin.read().splitlines() if line.strip()]
 
 
 def remove_rules(s: Settings, verb: str, go: bool, pick: Callable[[List[Rule]], List[Rule]]) -> int:
@@ -1750,6 +1756,7 @@ def traffic_line(row: Dict[str, str], wide: bool) -> str:
             + (f"  uid {row.get('uid', '?')}" if wide else ""))
 
 
+@phase("reading the traffic log")
 def cmd_log(s: Settings, args: Sequence[str]) -> int:
     since, denied, what = "1h", False, None
     it = iter(args)
@@ -1786,7 +1793,6 @@ def cmd_log(s: Settings, args: Sequence[str]) -> int:
             names = {what.lower(), os.path.basename(prog.path).lower()}
     cmd = [s.littlesnitch, "log-traffic", "-b", f"{start:%Y-%m-%d %H:%M:%S}"]
     OUT.det(f" >>> {shlex.join(cmd)}")
-    phase("reading the traffic log")
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
@@ -2078,6 +2084,7 @@ def denies_since(s: Settings, start: datetime.datetime) -> List[Tuple[str, Rule]
     return found
 
 
+@phase("watching what Little Snitch denied")
 def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     """What Little Snitch denied since the last run that no deny rule asked
     for. Run by the job, it sends each by WATCH_SEND -- once, then every
@@ -2085,7 +2092,6 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     it from watching; at a terminal it only shows, and keeps no state."""
     if args:
         err("00064", "watch takes nothing")
-    phase("watching what Little Snitch denied")
     prepare_dir(s)
     attended = _attended()
     now = time.time()
@@ -2122,23 +2128,24 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
         raise
     found: Dict[str, Denied] = {}
     earlier: Optional[List[Tuple[str, Rule]]] = None     # read only for a denial no deny rule covers now
-    for row in rows:
-        n = int(row.get("denyCount") or 0)
-        if not n or any(asked_for(r, row) for r in rules):
-            continue
-        if earlier is None:
-            earlier = denies_since(s, start)
-        if any(at >= row["date"] and asked_for(r, row) for at, r in earlier):
-            continue
-        d = Denied(show_program(row.get("connectingExecutable") or ""), show_program(row.get("parentAppExecutable") or ""),
-                   row.get("remoteHostname") or row.get("ipAddress") or "?",
-                   row.get("port", "?") + ("" if row.get("protocol") == "6"
-                                           else "/" + PROTOCOLS.get(row.get("protocol", ""), row.get("protocol", "?"))),
-                   row.get("uid") or "?")
-        d = found.setdefault(d.key, d)
-        d.denied += n
-        when = datetime.datetime.strptime(row["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-        d.first = min(d.first or when, when)
+    with phase("matching the denied connections against the rules"):
+        for row in rows:
+            n = int(row.get("denyCount") or 0)
+            if not n or any(asked_for(r, row) for r in rules):
+                continue
+            if earlier is None:
+                earlier = denies_since(s, start)
+            if any(at >= row["date"] and asked_for(r, row) for at, r in earlier):
+                continue
+            d = Denied(show_program(row.get("connectingExecutable") or ""), show_program(row.get("parentAppExecutable") or ""),
+                       row.get("remoteHostname") or row.get("ipAddress") or "?",
+                       row.get("port", "?") + ("" if row.get("protocol") == "6"
+                                               else "/" + PROTOCOLS.get(row.get("protocol", ""), row.get("protocol", "?"))),
+                       row.get("uid") or "?")
+            d = found.setdefault(d.key, d)
+            d.denied += n
+            when = datetime.datetime.strptime(row["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            d.first = min(d.first or when, when)
     for d in found.values():
         name = shlex.quote(os.path.basename(d.exe) or "?")
         if d.key not in seen:
@@ -2172,12 +2179,12 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     return 0
 
 
+@phase("sending a test line")
 def cmd_test_send(s: Settings, args: Sequence[str]) -> int:
     """ONE test line by exactly watch's path (WATCH_SEND); an error when it
     does not go out -- never queued: it is the proof the path works."""
     if args:
         err("00067", "--test-send takes nothing")
-    phase("sending a test line")
     line = (f"{SCRIPT_NAME}@{_host()}: test message by the watch's path, as {pwd.getpwuid(_geteuid()).pw_name}, "
             f"{datetime.datetime.now():%Y-%m-%d %H:%M}, config {' + '.join(map(str, s.files))} -- no action needed")
     ok, why = send_line(s, line)
@@ -2247,6 +2254,7 @@ def program_of(pid: int) -> str:
     return buf.value.decode(errors="replace") if n > 0 else ""
 
 
+@phase("watching Little Snitch's alerts")
 def cmd_held(s: Settings, args: Sequence[str]) -> int:
     """Each connection Little Snitch holds at an alert, as it happens -- watch
     cannot see one: Little Snitch keeps no row of it. When an alert opens,
@@ -2259,7 +2267,6 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
     it again."""
     if args:
         err("00072", "held takes nothing")
-    phase("watching Little Snitch's alerts")
     prepare_dir(s)
     attended = _attended()
     here = f"{SCRIPT_NAME}@{_host()}"
@@ -3907,6 +3914,46 @@ def t_watch_removed_deny(t: T) -> None:
         _attended = old
 
 
+def t_watch_names_the_failing_step(t: T) -> None:
+    """A bug in watch's matching is named as the matching, not as the export
+    that ended before it -- horse 2026-12-17, -Q watch as the job (trace
+    143346.49754, 1.6 b8a458c): 'ERROR 00071 [70]: unexpected IndexError
+    while exporting the rules', the trace in asked_for -> names_program ->
+    code_identity's files[0], a '*' path matching no file."""
+    global _attended
+    t.passed_roundtrip()
+    t.model(t.rules() + [{"action": "deny", "process": "identifier.APPLE/com.apple.curl", "remote-domains": "evil.example"}])
+    header = TRAFFIC.splitlines()[0]
+    when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},1.2.3.4,files.example.org,6,443,1,1,0,0,'
+                                       f'"{t.cellar}/gone/*/bin/gone",\n', encoding="utf-8")
+
+    def horse(p: Program) -> Optional[str]:     # what code_identity did there: files[0] of a glob that found nothing
+        return [p.path][1:][0]
+
+    real, old = globals()["code_identity"], _attended
+    globals()["code_identity"], _attended = horse, lambda: False
+    try:
+        rc, _, errs = t.run(["watch"])
+    finally:
+        globals()["code_identity"], _attended = real, old
+    trace = re.search(r"the trace: (\S+)", errs)
+    if trace:
+        with contextlib.suppress(OSError):
+            Path(trace.group(1)).unlink()
+    t.check(rc == 70 and "ERROR 00071 [70]: unexpected IndexError while matching the denied connections against the rules"
+            in errs, f"the matching named: [rc {rc}] {errs}")
+    # the contract every step keeps: one that ends hands back the step around it, one that fails keeps its name
+    with phase("the outer step"):
+        with phase("an inner step"):
+            pass
+        after = _phase
+        with contextlib.suppress(IndexError), phase("a failing step"):
+            raise IndexError("a bug")
+        failed = _phase
+    t.check(after == "the outer step" and failed == "a failing step", f"ended: {after!r}; failed: {failed!r}")
+
+
 def t_test_send(t: T) -> None:
     """--test-send sends ONE line by exactly watch's path (the default
     WATCH_SEND: my-ai, found on JOB_PATH, sends to py/my-little-snitch --
@@ -4541,7 +4588,7 @@ def t_stubs_run_when_python_is_a_script(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_names_the_failing_step, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
 ]
