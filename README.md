@@ -94,6 +94,11 @@ the rule no more, so its connections are denied as `#unknown`, with no alert
 on a machine nobody watches. `upgrade go` drops such a stale pin, and Little
 Snitch pins the new file at its next run, as it did after `allow`.
 
+`#unknown` has a second source that no rule fixes: a process still running
+from a file an upgrade deleted (a cask's old version folder). Its connections
+are denied until it is restarted; `upgrade` then finds no stale pin (Learned,
+2026-12-17).
+
 REMOTE is a domain (and its hosts), a host with `--host`, addresses with
 `--address` -- one, a pattern (`203.0.113.*`) or a list (`a, b`, as
 Little Snitch writes one; it stores the list sorted, so a list's order makes
@@ -243,6 +248,14 @@ within seconds).
   Little Snitch cannot be read, or it kept no traffic at all for
   `WATCH_SILENT` (default `1d`) -- any Mac moves traffic every minute, so an
   empty history means Little Snitch keeps none, and the watch sees nothing.
+- **A run that dies is sent too** -- ERROR 00070 or 00071, which the job's
+  log alone shows nobody: once per failure (the same ERROR in the same step
+  again sends nothing; another one is sent), and the next run that does not
+  die sends that it recovered, with the count. The same holds for `held`,
+  whose run ends only with its stream:
+
+      my-little-snitch@server: watch failed -- ERROR 00071 [70]: unexpected IndexError while matching the denied connections against the rules -- the trace: /tmp/my-little-snitch.2026-12-17_143346.49754.trace
+      my-little-snitch@server: watch recovered -- 1312 run(s) failed since 2026-11-30 15:48:02: ERROR 00071 [70]: unexpected IndexError while matching the denied connections against the rules
 - **A connection held at an alert is not seen here:** while Little Snitch
   holds it, it is not in the traffic history or Little Snitch's own log, and
   a cancelled alert leaves no row. `held` sees it.
@@ -429,7 +442,32 @@ user, changes nothing real. `private_terms` refuses, in the files this
 repository carries, any term listed in a `private-terms.local` beside the
 source (one a line, `#` a comment); without that file it skips.
 
+A commit runs only the tests its change needs: `my-rollout gate` picks them
+from `--run-tests --list` (`<title> TAB <function>` a test) and runs them by
+`--run-tests --titles <FILE>` (a title a line; one no test has fails the
+run). The titles starting `the suite:` read the source only and run in every
+gated run; `my-little-snitch.tests.links` ties a test to what it reaches
+without naming it (my-rollout's README, "A tool adopts the commit gate").
+
 ## Learned
+
+### 2026-12-17 15:00  #FROM:`my-little-snitch list codex`, `log '#unknown' --denied --since 6d` and `upgrade` on one Mac, look steps 6b1388 and 28172d @bd98f9d46c; codex's own log `~/.codex/logs_2.sqlite`
+
+- `#unknown (parent <Python>) -> chatgpt.com:443`, denied: 19516 log lines from
+  2026-12-12 15:16 to 2026-12-16 00:25:00, then none.
+- codex's rules name it by code identity (`2DC432GLL2/codex`, no pin);
+  `upgrade` found 0 stale pins (8 pins matching their file).
+- codex's log: one process, run from `Caskroom/codex/0.175.0` (a folder the
+  cask's upgrade to 0.177.1 had removed by 2026-12-12 01:45), failed every
+  request to chatgpt.com from the 12th to its end at 2026-12-16 00:25:36;
+  the same thread resumed on 0.177.4 at 00:26:05 succeeded. Processes of
+  other versions succeeded throughout.
+
+My inference, not proven: Little Snitch identifies a process by its file, so a
+process whose file is gone is `#unknown` at its next new connection, and the
+13 h before the first denial were a connection kept open. Against it: another
+codex process still succeeded 5 h after its own version folder went (the
+same keep-alive would explain it).
 
 ### 2026-12-09 14:43  #FROM:`lsof -a -n -P -p <pid> -i` on one Mac, a program held at a provoked alert, a look step's log @5f3c57b18
 

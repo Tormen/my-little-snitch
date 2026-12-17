@@ -2321,6 +2321,54 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
     err("00073", why)
 
 
+JOB_ERROR: Final = "error"    # in BACKUP_DIR as <verb>.error: first failing run (epoch), runs, the ERROR line
+
+
+def as_job(s: Settings, verb: str, argv: Sequence[str], work: Callable[[Settings, Sequence[str]], int],
+           args: Sequence[str]) -> int:
+    """WORK, watch's or held's. Run by the job, a run that dies (ERROR
+    00070/00071) is sent by WATCH_SEND -- once per failure: the same ERROR
+    in the same step again sends nothing -- and the first run that ends
+    otherwise sends that it recovered: the job's log alone reaches nobody.
+    At a terminal it only runs WORK."""
+    if _attended():
+        return work(s, args)
+    try:
+        rc = work(s, args)
+    except SnitchError:          # the tool's own refusal, which watch and held send themselves
+        job_state(s, verb, None)
+        raise
+    except Exception as e:       # as main says it, and sent; Ctrl-C passes through
+        f = failure(e, argv)
+        OUT.error(f.line)
+        job_state(s, verb, f)
+        return f.rc
+    job_state(s, verb, None)
+    return rc
+
+
+def job_state(s: Settings, verb: str, f: Optional[Failure]) -> None:
+    """Record how VERB's job run ended -- F, or None when it did not die --
+    and send what changed: a new failure, or the end of one."""
+    path = s.backup_dir / f"{verb}.{JOB_ERROR}"
+    here = f"{SCRIPT_NAME}@{_host()}"
+    now = time.time()
+    try:
+        was = read_state(path)
+        if f is None:
+            if was:
+                deliver(s, [f"{here}: {verb} recovered -- {was[1]} run(s) failed since {moment(float(was[0]))}: "
+                            f"{was[2]}"], now)
+                path.unlink()
+        elif was and was[2] == f.text:
+            write_state(path, [was[0], str(int(was[1]) + 1), f.text])
+        else:
+            deliver(s, [f"{here}: {verb} failed -- {f.line}"], now)
+            write_state(path, [str(int(now)), "1", f.text])
+    except OSError as e:
+        OUT.warn(f"{verb}'s failure state not kept, nothing sent: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
+
+
 # --- --install ---------------------------------------------------------------------
 
 def _self_path() -> str:
@@ -2631,7 +2679,10 @@ TRAFFIC
                        WATCH_REPEAT, and says
                        so when it cannot watch (Little Snitch unreadable, no
                        traffic for WATCH_SILENT); a message that cannot go out
-                       waits in a queue. At a terminal it only shows. A
+                       waits in a queue. A run that dies (ERROR 00070,
+                       00071) is sent once per failure, and the next run
+                       that does not die sends that it recovered -- held's
+                       too. At a terminal it only shows. A
                        connection held at an alert is not seen: Little
                        Snitch keeps no row of it -- held sees it
   held                 each connection Little Snitch holds at an alert, as
@@ -2668,6 +2719,10 @@ OPTIONS
   --config <FILE>          read FILE instead of searching for one
   --create-config [<FILE>] the default config, to stdout or into a new FILE
   --run-tests [<FILTER>]   the built-in tests (TAP)
+  --run-tests --list | --titles <FILE>
+                           the run list (title TAB function) | exactly the
+                           tests FILE names, a title a line (my-rollout's
+                           commit gate)
   --version                the exact build
   -h, --help               this
 
@@ -2755,7 +2810,7 @@ _geteuid: Callable[[], int] = os.geteuid
 def run(argv: Sequence[str]) -> int:
     first, _, value = (argv[0] if argv else "").partition("=")
     if first == "--run-tests":
-        return run_tests(argv[1] if len(argv) > 1 else "")
+        return run_tests(argv[1:])
     if first == "--version":
         OUT.result(version_line())
         return 0
@@ -2790,9 +2845,9 @@ def run(argv: Sequence[str]) -> int:
     if c.command == "log":
         return cmd_log(s, c.args)
     if c.command == "watch":
-        return cmd_watch(s, c.args)
+        return as_job(s, "watch", argv, cmd_watch, c.args)
     if c.command == "held":
-        return cmd_held(s, c.args)
+        return as_job(s, "held", argv, cmd_held, c.args)
     if c.command == "--install":
         return cmd_install(s, c.args)
     if c.command == "--test-send":
@@ -2865,6 +2920,33 @@ def trace_file() -> Path:
     return Path(tempfile.gettempdir()) / f"{SCRIPT_NAME}.{datetime.datetime.now():%Y-%m-%d_%H%M%S}.{os.getpid()}.trace"
 
 
+@dataclass(frozen=True)
+class Failure:
+    """A run that died: ERROR 00070 (an OSError) or 00071 (a bug, its trace
+    in a file). TEXT is the same for the same failure in the same step; the
+    trace's name differs on every run."""
+    text: str
+    rc: int
+    trace: str = ""
+
+    @property
+    def line(self) -> str:
+        return self.text + (f" -- the trace: {self.trace}" if self.trace else "")
+
+
+def failure(e: Exception, argv: Sequence[str]) -> Failure:
+    """E, raised while _phase ran, as its one ERROR line; a bug's trace is
+    written to a file first."""
+    if isinstance(e, OSError):
+        return Failure(f"ERROR 00070 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""), 1)
+    where = trace_file()
+    try:
+        where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
+    except OSError:
+        where = Path("(not written)")
+    return Failure(f"ERROR 00071 [70]: unexpected {type(e).__name__} while {_phase}", 70, str(where))
+
+
 def main(argv: Sequence[str]) -> int:
     """Every way a run ends: 0; 1 with ONE error line; 130 on Ctrl-C; 70 and a
     trace file on a bug -- never a traceback on the screen."""
@@ -2877,17 +2959,10 @@ def main(argv: Sequence[str]) -> int:
         OUT.error(f"{SCRIPT_NAME}: interrupted (Ctrl-C) while {_phase} -- nothing restored after that point; "
                   f"run it again")
         return 130
-    except OSError as e:
-        OUT.error(f"ERROR 00070 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
-        return 1
-    except Exception as e:   # a bug: one line here, the trace in a file
-        where = trace_file()
-        try:
-            where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
-        except OSError:
-            where = Path("(not written)")
-        OUT.error(f"ERROR 00071 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
-        return 70
+    except Exception as e:   # an OSError, or a bug: one line here, a bug's trace in a file
+        f = failure(e, argv)
+        OUT.error(f.line)
+        return f.rc
 
 
 # --- --run-tests -----------------------------------------------------------
@@ -3919,7 +3994,7 @@ def t_watch_removed_deny(t: T) -> None:
 
 def t_watch_glob_matching_nothing(t: T) -> None:
     """A '*' path that matches no file has no code identity, so an
-    'identifier.' rule does not name it -- horse 2026-12-17, -Q watch as the
+    'identifier.' rule does not name it -- one Mac 2026-12-17, -Q watch as the
     job (trace 143346.49754, 1.6 b8a458c): code_identity took files[0] of an
     empty glob, and watch died on IndexError every minute for 17 days."""
     global _attended
@@ -3947,7 +4022,7 @@ def t_watch_glob_matching_nothing(t: T) -> None:
 
 def t_watch_names_the_failing_step(t: T) -> None:
     """A bug in watch's matching is named as the matching, not as the export
-    that ended before it -- horse 2026-12-17, -Q watch as the job (trace
+    that ended before it -- one Mac 2026-12-17, -Q watch as the job (trace
     143346.49754, 1.6 b8a458c): 'ERROR 00071 [70]: unexpected IndexError
     while exporting the rules', the trace in asked_for -> names_program ->
     code_identity's files[0], a '*' path matching no file."""
@@ -3959,11 +4034,11 @@ def t_watch_names_the_failing_step(t: T) -> None:
     (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},1.2.3.4,files.example.org,6,443,1,1,0,0,'
                                        f'"{t.cellar}/gone/*/bin/gone",\n', encoding="utf-8")
 
-    def horse(p: Program) -> Optional[str]:     # what code_identity did there: files[0] of a glob that found nothing
+    def glob_of_nothing(p: Program) -> Optional[str]:     # what code_identity did there: files[0] of a glob that found nothing
         return [p.path][1:][0]
 
     real, old = globals()["code_identity"], _attended
-    globals()["code_identity"], _attended = horse, lambda: False
+    globals()["code_identity"], _attended = glob_of_nothing, lambda: False
     try:
         rc, _, errs = t.run(["watch"])
     finally:
@@ -3983,6 +4058,68 @@ def t_watch_names_the_failing_step(t: T) -> None:
             raise IndexError("a bug")
         failed = _phase
     t.check(after == "the outer step" and failed == "a failing step", f"ended: {after!r}; failed: {failed!r}")
+
+
+def t_job_failure_is_sent(t: T) -> None:
+    """A job run that dies is sent by WATCH_SEND, once per failure, and the
+    next run that does not die sends that it recovered -- one Mac 2026-12-17:
+    22436 'ERROR 00071 [70]: unexpected IndexError while exporting the
+    rules' in root's log since 2026-11-30 15:48, nothing sent. At a terminal
+    nothing is sent."""
+    global _attended
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    t.model(t.rules() + [{"action": "deny", "process": "identifier.APPLE/com.apple.curl", "remote-domains": "evil.example"}])
+    header = TRAFFIC.splitlines()[0]
+    when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (t.dir / "traffic.csv").write_text(f'{header}\n{when},out,{t.uid},1.2.3.4,files.example.org,6,443,1,1,0,0,'
+                                       f'"{t.cellar}/gone/*/bin/gone",\n', encoding="utf-8")
+
+    def glob_of_nothing(p: Program) -> Optional[str]:     # what code_identity did there: files[0] of a glob that found nothing
+        return [p.path][1:][0]
+
+    def denied(p: Program) -> Optional[str]:
+        raise PermissionError(13, "Operation not permitted", p.path)
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def watch() -> Tuple[int, str]:
+        rc, _, errs = t.run(["watch"])
+        trace = re.search(r"the trace: (\S+)", errs)
+        if trace:
+            with contextlib.suppress(OSError):
+                Path(trace.group(1)).unlink()
+        return rc, errs
+
+    real, old = globals()["code_identity"], _attended
+    globals()["code_identity"], _attended = glob_of_nothing, lambda: True
+    try:
+        rc, errs = watch()
+        t.check(rc == 70 and "ERROR 00071 [70]" in errs and posts() == [], f"at a terminal: shown, not sent: {posts()} {errs}")
+        _attended = lambda: False
+        runs = [watch(), watch()]
+        t.check([rc for rc, _ in runs] == [70, 70] and all("ERROR 00071 [70]: unexpected IndexError" in e for _, e in runs),
+                f"the job's runs die as before: {runs}")
+        t.check(len(posts()) == 1 and "watch failed -- ERROR 00071 [70]: unexpected IndexError while matching the denied "
+                "connections against the rules -- the trace: " in posts()[0], f"sent once, the second run sends nothing: {posts()}")
+        globals()["code_identity"] = denied
+        rc, errs = watch()
+        t.check(rc == 1 and len(posts()) == 2 and "watch failed -- ERROR 00070 [1]: while matching the denied connections "
+                "against the rules: Operation not permitted" in posts()[1], f"another failure is sent: {posts()} {errs}")
+        globals()["code_identity"] = real
+        rc, errs = watch()
+        t.check(rc == 0 and len(posts()) == 4 and "DENIED gone -> files.example.org:443" in posts()[2]
+                and re.search(r"watch recovered -- 1 run\(s\) failed since \d\d:\d\d:\d\d: ERROR 00070 \[1\]", posts()[3]) is not None,
+                f"the next good run: its denial, then that it recovered: {posts()} {errs}")
+        rc, errs = watch()
+        t.check(rc == 0 and len(posts()) == 4, f"recovered once: {posts()} {errs}")
+    finally:
+        globals()["code_identity"], _attended = real, old
 
 
 def t_test_send(t: T) -> None:
@@ -4617,26 +4754,95 @@ def t_stubs_run_when_python_is_a_script(t: T) -> None:
     t.check(rc == 0 and len(out.splitlines()) == 5, f"the stub's five rules: rc {rc}, {out!r} {errs!r}")
 
 
+def t_run_list(t: T) -> None:
+    """my-rollout's runner contract: --list gives the run list, --titles FILE runs exactly its titles. The case:
+    2026-12-17, 53 tests in 2m21s on every commit (TESTS_SLOW), as the tool had neither."""
+    def tests(*argv: str) -> Tuple[int, str, str]:
+        out, errs = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errs):
+            rc = main(["--run-tests", *argv])
+        return rc, out.getvalue(), errs.getvalue()
+    rc, out, _ = tests("--list")
+    rows = [x.split("\t") for x in out.splitlines()]
+    t.check(rc == 0 and len(rows) == len(TESTS) and all(len(r) == 2 and callable(globals().get(r[1])) for r in rows),
+            f"one '<title> TAB <a function it defines>' per test: rc {rc}, {len(rows)} lines for {len(TESTS)}")
+    t.check([r[0] for r in rows if r[0].startswith("the suite: ")]
+            == ["the suite: t_errors_have_unique_codes", "the suite: t_private_terms"],
+            f"the source-only tests are static, so every gated run runs them: {out!r}")
+    titles = t.dir / "titles"
+    titles.write_text("the suite: t_errors_have_unique_codes\nt_no_such_test\n\nthe suite: t_errors_have_unique_codes\n")
+    rc, out, _ = tests("--titles", str(titles))
+    t.check(rc == 1 and out.startswith("1..1\nok 1 - the suite: t_errors_have_unique_codes\n")
+            and " >>> --titles: 1 title(s) name no test of the run list -- 't_no_such_test'" in out,
+            f"ADVERSARIAL: a title no test has is said and fails the run; the known one runs once: rc {rc}, {out!r}")
+    titles.write_text("the suite: t_errors_have_unique_codes\n")
+    rc, out, _ = tests("--titles", str(titles))
+    t.check(rc == 0 and out == "1..1\nok 1 - the suite: t_errors_have_unique_codes\n", f"exactly its titles: {rc} {out!r}")
+    titles.write_text("")
+    rc, out, _ = tests("--titles", str(titles))
+    t.check(rc == 0 and out == "1..0\n", f"an empty FILE runs none and passes: rc {rc}, {out!r}")
+    rc, _, errs = tests("--titles", str(t.dir / "absent"))
+    t.check(rc == 1 and "ERROR 00079 [1]" in errs, f"an unreadable FILE: rc {rc}, {errs!r}")
+
+
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
+    t_run_list,
 ]
+# the tests that read the source only, in seconds: my-rollout's commit gate runs a title starting `the suite:` in
+# every gated run, whatever the change
+STATIC_TESTS: Final = (t_errors_have_unique_codes, t_private_terms)
+# the run list: each test's title, then the function the title runs
+RUN_LIST: Final[List[Tuple[str, Callable[[T], None]]]] = [
+    (("the suite: " if f in STATIC_TESTS else "") + f.__name__, f) for f in TESTS]
 
 
-def run_tests(name_filter: str) -> int:
+def run_tests(args: Sequence[str]) -> int:
+    """`--run-tests [<FILTER>]`: the tests whose title holds FILTER. `--list`: the run list, `<title> TAB
+    <function>` a line, nothing run. `--titles FILE`: exactly the tests FILE names, one title a line, each once
+    -- a title no test has is said and fails the run, as a gate must never pass on a test it did not run.
+    The last two are my-rollout's runner contract: its commit gate picks the titles a change needs."""
+    if args[:1] == ["--list"]:
+        if len(args) > 1:
+            err("00077", f"--run-tests --list takes no argument, got {len(args) - 1}")
+        sys.stdout.write("".join(f"{title}\t{f.__name__}\n" for title, f in RUN_LIST))
+        return 0
+    if args[:1] == ["--titles"]:
+        if len(args) != 2:
+            err("00078", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+        try:
+            want = [x for x in Path(args[1]).read_text(encoding="utf-8", errors="replace").split("\n") if x.strip()]
+        except OSError as e:
+            err("00079", f"--run-tests --titles: '{args[1]}' cannot be read ({e.strerror}) -- name a file of test "
+                         f"titles, one a line")
+        by_title = dict(RUN_LIST)
+        unknown = [x for x in want if x not in by_title]
+        rc = run_chosen([(x, by_title[x]) for x in dict.fromkeys(want) if x in by_title])
+        if unknown:
+            print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+                  f"{'; '.join(repr(x) for x in unknown[:3])}")
+            return 1
+        return rc
+    if len(args) > 1:
+        err("00080", f"--run-tests takes at most one FILTER, got {len(args)}")
+    return run_chosen([(title, f) for title, f in RUN_LIST if (args[0] if args else "") in title])
+
+
+def run_chosen(chosen: Sequence[Tuple[str, Callable[[T], None]]]) -> int:
+    """The tests CHOSEN, each in a temp folder of its own, as TAP; 1 when one failed."""
     global _geteuid, _completion_on, _codesign, _site_conf
     defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n)}
     listed = {f.__name__ for f in TESTS}
     if defined != listed:
         print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
         return 1
-    chosen = [f for f in TESTS if name_filter in f.__name__]
     print(f"1..{len(chosen)}", flush=True)
     bad, home = 0, Path.cwd()
     real_euid, real_codesign, real_site = _geteuid, _codesign, _site_conf
-    for k, test in enumerate(chosen, 1):
+    for k, (title, test) in enumerate(chosen, 1):
         with tempfile.TemporaryDirectory(prefix=f"{SCRIPT_NAME}-tests.") as d:
             t = T(Path(d).resolve())
             os.chdir(t.dir)
@@ -4653,7 +4859,7 @@ def run_tests(name_filter: str) -> int:
                 _geteuid, _completion_on, _codesign, _site_conf = real_euid, True, real_codesign, real_site
                 os.chdir(home)
                 OUT.__init__()
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}{' # SKIP ' + t.skipped if t.skipped else ''}",
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {title}{' # SKIP ' + t.skipped if t.skipped else ''}",
               flush=True)
         for b in t.bad:
             print(f"#   {b}")

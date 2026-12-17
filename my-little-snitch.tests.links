@@ -1,0 +1,3 @@
+# my-rollout --run-tests --changed: a test tied to a definition it depends on without naming it
+# <definition> TAB <test title> TAB <the case> -- my-rollout's README.md, "The commit gate"
+launcher	t_ctrl_c	the tool run as a program: the lines outside every definition (the __main__ block) -- adopted 2026-12-17
