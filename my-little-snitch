@@ -45,8 +45,8 @@ from pathlib import Path
 from typing import Callable, Dict, Mapping, Final, Generator, List, Literal, NoReturn, Optional, Sequence, Set, Tuple, cast
 
 SCRIPT_NAME: Final = "my-little-snitch"
-SCRIPT_VERSION: Final = "1.8"
-SCRIPT_COMMIT: Final = "3c2f065"
+SCRIPT_VERSION: Final = "1.9"
+SCRIPT_COMMIT: Final = "9cfd610"
 REPOSITORY: Final = "Tormen/my-little-snitch"      # whose tags --version may read as releases
 
 
