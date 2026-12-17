@@ -1870,6 +1870,9 @@ WATCH_LAST: Final = "watch.last"         # in BACKUP_DIR: where the last run's r
 WATCH_SEEN: Final = "watch.seen"         # key TAB first TAB sent TAB denied, per connection sent
 WATCH_TRAFFIC: Final = "watch.traffic"   # when a run last read any traffic (epoch)
 WATCH_QUEUE: Final = "watch.queue"       # queued TAB retries TAB line, per message not yet delivered
+# how long WATCH_SEND may take before it counts as not sent: a send past it may still deliver, and the line queued
+# for the next run then arrives twice -- so far above the slowest send seen (my-ai as root on one Mac, 153 s)
+SEND_TIMEOUT: Final = 600
 
 
 def write_state(path: Path, lines: List[str]) -> None:
@@ -2004,9 +2007,11 @@ def send_line(s: Settings, line: str) -> Tuple[bool, str]:
     if not prog:
         return False, f"no {name} on JOB_PATH"
     try:
-        r = subprocess.run([prog, *rest, line], cwd="/", capture_output=True, text=True, timeout=120,
+        r = subprocess.run([prog, *rest, line], cwd="/", capture_output=True, text=True, timeout=SEND_TIMEOUT,
                            stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired:
+        return False, f"no answer within {SEND_TIMEOUT} s, stopped -- it may still have delivered"
+    except OSError as e:
         return False, str(e)
     said = (r.stderr or r.stdout).strip().splitlines()
     return r.returncode == 0, f"[rc {r.returncode}] {said[-1] if said else ''}".strip()
@@ -4157,6 +4162,52 @@ def t_test_send(t: T) -> None:
         t.check(rc != 0 and f"ERROR {code}" in errs and "WATCH_SEND" in errs, f"WATCH_SEND={bad}: refused: {errs}")
 
 
+def t_send_timeout(t: T) -> None:
+    """A WATCH_SEND that delivers within SEND_TIMEOUT is sent once -- one Mac
+    2026-12-17 15:40-17:47: my-ai send, run as root by the job, took 144-153 s
+    and delivered each time, but a 120 s bound stopped it, so the line was
+    queued and sent again on every run: 43 items 'DENIED iStat Menus Menubar ->
+    licensing.istatmenus.app:443 ... (queued 15:40, sent 17:47 [42 retries])'.
+    A send past the bound is queued, and says it may still have delivered.
+    The sender's time is simulated: subprocess.run answers as that send did."""
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text("#!/bin/sh\n")
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    s = load_settings(str(t.config()))
+    posts: List[str] = []
+    took = [153.0]
+    real = subprocess.run
+
+    def sender(cmd: List[str], **kw: object) -> "subprocess.CompletedProcess[str]":
+        if took[0] < 600:          # it delivers, as each of that Mac's 43 did
+            posts.append(cmd[-1])
+        bound = cast(float, kw["timeout"])
+        if took[0] > bound:
+            raise subprocess.TimeoutExpired(cmd, bound)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    line = "DENIED iStat Menus Menubar -> licensing.istatmenus.app:443 (owner root, 1 denied, 15:40:12)"
+    errs = io.StringIO()
+    setattr(subprocess, "run", sender)
+    try:
+        with contextlib.redirect_stderr(errs):
+            now = time.time()
+            for run in range(3):        # three watch runs, three minutes apart
+                deliver(s, [line] if run == 0 else [], now + 180 * run)
+            took[0] = 700.0
+            deliver(s, ["DENIED curl -> example.com:80"], now + 600)
+    finally:
+        setattr(subprocess, "run", real)
+    queue = read_state(s.backup_dir / WATCH_QUEUE)
+    t.check(len(posts) == 1 and posts[0] == line,
+            f"a send of 153 s goes out once, not once per run: {len(posts)} sent {posts[1:2]}")
+    t.check(len(queue) == 1 and queue[0].endswith("DENIED curl -> example.com:80")
+            and f"no answer within {SEND_TIMEOUT} s, stopped -- it may still have delivered" in errs.getvalue(),
+            f"a send past {SEND_TIMEOUT} s: queued, and said it may have delivered: {queue} {errs.getvalue()!r}")
+
+
 def t_install_watch(t: T) -> None:
     """--install shows each part [ ok ] or [FIX] and changes nothing; go
     writes the job (this build, -Q watch, every WATCH_INTERVAL, JOB_PATH),
@@ -4787,7 +4838,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,

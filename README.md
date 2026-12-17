@@ -244,6 +244,10 @@ within seconds).
   first, and delivered with its time: `(queued 15:41, sent 15:47 [6 retries])`.
   A time in a line names its date when it is not the day the line is sent:
   `(..., 1 denied, 2026-12-08 17:42:48) ... (queued 2026-12-08 17:43, sent 18:06 [0 retries])`.
+  A send that has not ended after 600 s is stopped and counts as not sent
+  (`no answer within 600 s, stopped -- it may still have delivered`): it may
+  have delivered all the same, and then its line arrives twice. my-ai as root
+  has taken up to 153 s.
 - **What it cannot watch, it reports too,** by the same path and as often:
   Little Snitch cannot be read, or it kept no traffic at all for
   `WATCH_SILENT` (default `1d`) -- any Mac moves traffic every minute, so an
