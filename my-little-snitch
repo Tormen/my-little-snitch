@@ -1909,6 +1909,8 @@ def traffic_rows(s: Settings, start: datetime.datetime) -> List[Dict[str, str]]:
 
 
 _identities: Dict[str, Optional[str]] = {}
+# owner 'system' is root and the daemons, the uids below this: macOS gives its login users 501 and up
+SYSTEM_UID_LIMIT: Final = 500
 
 
 def recall_identities(path: Path) -> Dict[str, str]:
@@ -1945,9 +1947,9 @@ def names_program(spec: object, exe: str) -> bool:
     return fnmatch.fnmatchcase(prog, shown)
 
 
-def asked_for(r: Rule, row: Dict[str, str]) -> bool:
-    """Whether the deny R covers the denied connection ROW: a deny rule asked
-    for it, so it is no finding."""
+def covers(r: Rule, row: Dict[str, str]) -> bool:
+    """Whether the rule R covers the connection ROW of log-traffic: its
+    program, remote, port, protocol, owner and direction."""
     exe, parent = row.get("connectingExecutable") or "", row.get("parentAppExecutable") or ""
     if "via" in r:
         if not names_program(r["via"], exe) or not ("process" not in r or names_program(r["process"], parent)):
@@ -1976,8 +1978,27 @@ def asked_for(r: Rule, row: Dict[str, str]) -> bool:
         return False
     if r.get("uid") is not None and str(r.get("uid")) != row.get("uid"):
         return False
+    uid = row.get("uid") or ""
+    if r.get("owner") == "system" and uid.isdigit() and int(uid) >= SYSTEM_UID_LIMIT:
+        return False
     direction = {"in": "incoming", "out": "outgoing"}.get(row.get("direction", ""), "")
     return _direction(r) in ("both", direction)
+
+
+def _written(r: Rule) -> str:
+    """When Little Snitch last wrote the rule R, dated as log-traffic dates its
+    rows (UTC, 2026-12-01T10:00:00Z), so the two compare as strings; '' when
+    it does not say."""
+    return str(r.get("modificationDate") or r.get("creationDate") or "")
+
+
+def _allow_named(r: Rule) -> str:
+    """The allow R as watch names it: 'allow 9c5e4d of 2026-12-01 11:00', in local time."""
+    try:
+        when = datetime.datetime.strptime(_written(r), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return f"allow {rule_id(r)}"
+    return f"allow {rule_id(r)} of {when.astimezone():%Y-%m-%d %H:%M}"
 
 
 def _owner_of(uid: str) -> str:
@@ -1999,6 +2020,11 @@ class Denied:
     uid: str
     denied: int = 0
     first: Optional[datetime.datetime] = None
+    allow: str = ""         # the live allow that covered it before it was denied: 'allow 9c5e4d of <when>'
+
+    @property
+    def why(self) -> str:
+        return f"{self.allow} covers it, yet Little Snitch denied it" if self.allow else "no deny rule asked for it"
 
     @property
     def key(self) -> str:
@@ -2116,7 +2142,8 @@ def denies_since(s: Settings, start: datetime.datetime) -> List[Tuple[str, Rule]
 @phase("watching what Little Snitch denied")
 def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     """What Little Snitch denied since the last run that no deny rule asked
-    for. Run by the job, it sends each by WATCH_SEND -- once, then every
+    for, naming the allow older than the denial that covers it, if any; a
+    denial only an allow written since covers is left out. Run by the job, it sends each by WATCH_SEND -- once, then every
     WATCH_REPEAT while it keeps happening -- and says the same of what keeps
     it from watching; at a terminal it only shows, and keeps no state."""
     if args:
@@ -2152,28 +2179,36 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
 
     try:
         rows = traffic_rows(s, start)
-        rules = [r for r in load_rules(s) if r.get("action") == "deny" and not r.get("disabled")]
+        live = [r for r in load_rules(s) if not r.get("disabled")]
     except SnitchError as e:
         notice("!unreadable", f"cannot watch -- {e.text}")
         finish()
         raise
+    denies = [r for r in live if r.get("action") == "deny"]
+    allows = [r for r in live if r.get("action") == "allow"]
     found: Dict[str, Denied] = {}
     earlier: Optional[List[Tuple[str, Rule]]] = None     # read only for a denial no deny rule covers now
     with phase("matching the denied connections against the rules"):
         for row in rows:
             n = int(row.get("denyCount") or 0)
-            if not n or any(asked_for(r, row) for r in rules):
+            if not n or any(covers(r, row) for r in denies):
                 continue
             if earlier is None:
                 earlier = denies_since(s, start)
-            if any(at >= row["date"] and asked_for(r, row) for at, r in earlier):
+            if any(at >= row["date"] and covers(r, row) for at, r in earlier):
                 continue
+            allowed = [r for r in allows if covers(r, row)]
+            before = [r for r in allowed if _written(r) <= row["date"]]
+            if allowed and not before:
+                continue        # an allow written since covers it: the rule it lacked is there now
             d = Denied(show_program(row.get("connectingExecutable") or ""), show_program(row.get("parentAppExecutable") or ""),
                        row.get("remoteHostname") or row.get("ipAddress") or "?",
                        row.get("port", "?") + ("" if row.get("protocol") == "6"
                                                else "/" + PROTOCOLS.get(row.get("protocol", ""), row.get("protocol", "?"))),
                        row.get("uid") or "?")
             d = found.setdefault(d.key, d)
+            if before and not d.allow:
+                d.allow = _allow_named(before[0])
             d.denied += n
             when = datetime.datetime.strptime(row["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
             d.first = min(d.first or when, when)
@@ -2181,15 +2216,14 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
         name = shlex.quote(os.path.basename(d.exe) or "?")
         if d.key not in seen:
             messages.append(f"{here}: {d.what}, {d.denied} denied, {moment((d.first or start).timestamp())}) "
-                            f"-- no deny rule asked for it: "
-                         f"{SCRIPT_NAME} log {name} --denied")
+                            f"-- {d.why}: {SCRIPT_NAME} log {name} --denied")
             seen[d.key] = [d.key, str(int(now)), str(int(now)), str(d.denied)]
             continue
         total = int(seen[d.key][3]) + d.denied
         seen[d.key][3] = str(total)
         if due(d.key):
             since = datetime.datetime.fromtimestamp(float(seen[d.key][1]))
-            messages.append(f"{here}: {d.what}, {total} denied since {since:%Y-%m-%d %H:%M}) -- still, no deny rule asked for it")
+            messages.append(f"{here}: {d.what}, {total} denied since {since:%Y-%m-%d %H:%M}) -- still, {d.why}")
             seen[d.key][2] = str(int(now))
     traffic = read_state(s.backup_dir / WATCH_TRAFFIC)
     if rows or not traffic:
@@ -2701,8 +2735,11 @@ TRAFFIC
                        --since reaches as far back as Little Snitch keeps:
                        on one Mac, 14 months (2025-08-13 on 2026-10-28)
   watch                what Little Snitch denied since the last run that no
-                       deny rule asked for -- a program that needs a rule.
-                       Run by the job: sends each by WATCH_SEND (my-ai,
+                       deny rule asked for -- a program that needs a rule;
+                       when an allow older than the denial covers it, that
+                       allow is named (Little Snitch denied all the same),
+                       and one written after it hides it (the rule it
+                       lacked is there now). Run by the job: sends each by WATCH_SEND (my-ai,
                        to this tool's session), once and then every
                        WATCH_REPEAT, and says
                        so when it cannot watch (Little Snitch unreadable, no
@@ -4146,6 +4183,59 @@ def t_watch_names_the_failing_step(t: T) -> None:
     t.check(after == "the outer step" and failed == "a failing step", f"ended: {after!r}; failed: {failed!r}")
 
 
+def t_watch_allow_covers(t: T) -> None:
+    """A denial an allow covers is no rule missing -- one Mac 2026-12-17
+    23:44: 'DENIED ssh (parent Python) -> <server>:22 (owner root, 8 denied,
+    2026-12-10 07:17:00) -- no deny rule asked for it', while the allow
+    my-little-snitch's --install writes for root's ssh to that server covered it,
+    and another, for any ssh to port 24947, covered the same Python's denial
+    to a VPS of 2026-12-11. Owner 'system' is root and the daemons, never a
+    login user (uid 501)."""
+    global _attended
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    write_state(t.dir / "state" / WATCH_LAST, [str(datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc).timestamp())])
+    _identities.pop("/usr/bin/ssh", None)
+    t.signed("/usr/bin/ssh", "com.apple.ssh", "platform")
+    star = t.python("3.15")
+    python = star.replace("*", "3.15.0")
+    ssh = "identifier.APPLE/com.apple.ssh"
+    t.model(t.rules() + [
+        {"action": "allow", "process": "path." + star[1:], "via": ssh, "remote-addresses": "192.0.2.10", "ports": "22",
+         "protocol": "tcp", "owner": "system", "creationDate": "2026-12-01T10:00:00Z", "modificationDate": "2026-12-01T10:00:00Z"},
+        {"action": "allow", "via": ssh, "remote": "any", "ports": "24947", "protocol": "tcp",
+         "creationDate": "2026-12-15T09:00:00Z", "modificationDate": "2026-12-15T09:00:00Z"},
+        {"action": "allow", "via": ssh, "remote": "any", "ports": "22", "protocol": "tcp", "owner": "system",
+         "creationDate": "2026-11-01T09:00:00Z", "modificationDate": "2026-11-01T09:00:00Z"},
+    ])
+    install = next(r for r in t.rules() if r.get("remote-addresses") == "192.0.2.10")
+    written = datetime.datetime(2026, 12, 1, 10, tzinfo=datetime.timezone.utc).astimezone()
+    header = TRAFFIC.splitlines()[0]
+    (t.dir / "traffic.csv").write_text(
+        f'{header}\n'
+        f'2026-12-10T07:17:00Z,out,0,192.0.2.10,,6,22,1,8,0,0,"/usr/bin/ssh","{python}"\n'
+        f'2026-12-11T19:55:00Z,out,0,198.51.100.7,vps.example.net,6,24947,1,3,0,0,"/usr/bin/ssh","{python}"\n'
+        f'2026-12-12T08:00:00Z,out,501,203.0.113.5,,6,22,1,1,0,0,"/usr/bin/ssh",\n', encoding="utf-8")
+    old = _attended
+    _attended = lambda: False
+    try:
+        rc, _, errs = t.run(["watch"])
+    finally:
+        _attended = old
+    posts = [x for x in ((t.dir / "posts.log").read_text().splitlines() if (t.dir / "posts.log").exists() else [])
+             if "DENIED" in x]
+    to = {host: [x for x in posts if f"-> {host}:" in x] for host in ("192.0.2.10", "vps.example.net", "203.0.113.5")}
+    t.check(rc == 0 and len(to["192.0.2.10"]) == 1
+            and f"-- allow {rule_id(install)} of {written:%Y-%m-%d %H:%M} covers it, yet Little Snitch denied it"
+            in to["192.0.2.10"][0], f"the older allow named: [rc {rc}] {posts} {errs}")
+    t.check(to["vps.example.net"] == [], f"an allow written after the denial: not sent: {posts}")
+    t.check(len(to["203.0.113.5"]) == 1 and "-- no deny rule asked for it" in to["203.0.113.5"][0],
+            f"owner system does not cover uid 501: {posts}")
+
+
 def t_job_failure_is_sent(t: T) -> None:
     """A job run that dies is sent by WATCH_SEND, once per failure, and the
     next run that does not die sends that it recovered -- one Mac 2026-12-17:
@@ -4919,7 +5009,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,

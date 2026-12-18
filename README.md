@@ -225,7 +225,11 @@ denying by itself -- a program that needs a rule from the tool that owns it.
 A deny you set on purpose is never reported, even when it was removed before
 the watch ran: a deny in a change's backup dated at or after the denial
 counts as a live one does (a probe that denies, connects and removes the deny
-within seconds).
+within seconds). An allow that covers it is named instead, with its date:
+one older than the denial means the rule was there and Little Snitch denied
+all the same, so no tool lacks a rule; one written after the denial is the
+rule it lacked, there now, and the denial is not reported. Owner `system`
+covers root and the daemons, uids below 500 (macOS's login users start at 501).
 
 - **Where it reports:** run by the job, one line per connection, sent by the
   command `WATCH_SEND`, the line added as its last word (default `my-ai send
@@ -238,6 +242,7 @@ within seconds).
 
       my-little-snitch@server: DENIED Python -> imap.example.org:993 (owner alice, 4 denied, 15:40:12) -- no deny rule asked for it: my-little-snitch log Python --denied
       my-little-snitch@server: DENIED Python -> imap.example.org:993 (owner alice, 31 denied since 2026-11-15 15:40) -- still, no deny rule asked for it
+      my-little-snitch@server: DENIED ssh (parent Python) -> 192.0.2.10:22 (owner root, 1 denied, 07:17:00) -- allow 9c5e4d of 2026-12-01 11:00 covers it, yet Little Snitch denied it: my-little-snitch log ssh --denied
 
 - **A message my-ai cannot take now waits:** while the session host cannot
   be reached (my-ai's rc is not 0) it is queued, retried on every run, oldest
