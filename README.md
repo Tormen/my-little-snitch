@@ -230,6 +230,8 @@ one older than the denial means the rule was there and Little Snitch denied
 all the same, so no tool lacks a rule; one written after the denial is the
 rule it lacked, there now, and the denial is not reported. Owner `system`
 covers root and the daemons, uids below 500 (macOS's login users start at 501).
+A program Little Snitch did not identify (`#unknown`) is covered by no rule
+-- a stale pin or a deleted file (above) -- and is reported as such.
 
 - **Where it reports:** run by the job, one line per connection, sent by the
   command `WATCH_SEND`, the line added as its last word (default `my-ai send
@@ -243,6 +245,7 @@ covers root and the daemons, uids below 500 (macOS's login users start at 501).
       my-little-snitch@server: DENIED Python -> imap.example.org:993 (owner alice, 4 denied, 15:40:12) -- no deny rule asked for it: my-little-snitch log Python --denied
       my-little-snitch@server: DENIED Python -> imap.example.org:993 (owner alice, 31 denied since 2026-11-15 15:40) -- still, no deny rule asked for it
       my-little-snitch@server: DENIED ssh (parent Python) -> 192.0.2.10:22 (owner root, 1 denied, 07:17:00) -- allow 9c5e4d of 2026-12-01 11:00 covers it, yet Little Snitch denied it: my-little-snitch log ssh --denied
+      my-little-snitch@server: DENIED #unknown (parent Installer) -> self.events.data.microsoft.com:443 (owner root, 8 denied, 15:08:50) -- Little Snitch did not identify its program, so no rule applies: its file no longer matches a rule's pin ('my-little-snitch upgrade' drops the pin) or was deleted while it ran (until it restarts): my-little-snitch log '#unknown' --denied
 
 - **A message my-ai cannot take now waits:** while the session host cannot
   be reached (my-ai's rc is not 0) it is queued, retried on every run, oldest
@@ -465,6 +468,15 @@ gated run; `my-little-snitch.tests.links` ties a test to what it reaches
 without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
+
+### 2026-12-20 15:09  #FROM:`my-little-snitch watch` (1.12) on one Mac, its line as sent
+
+- `DENIED #unknown (parent Installer) -> self.events.data.microsoft.com:443
+  (owner root, 8 denied, 15:08:50)`, while an allow of 2024-02-21 matched the
+  connection's parent, remote and port: Little Snitch denied it all the same.
+  With the syncthing (stale pin) and codex (deleted file) cases below: no rule
+  applies to an `#unknown` program. An installer's child fits the deleted
+  file (my inference: a package script run from a folder removed after it).
 
 ### 2026-12-17 15:00  #FROM:`my-little-snitch list codex`, `log '#unknown' --denied --since 6d` and `upgrade` on one Mac, look steps 6b1388 and 28172d @bd98f9d46c; codex's own log `~/.codex/logs_2.sqlite`
 

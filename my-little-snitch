@@ -1912,6 +1912,11 @@ def traffic_rows(s: Settings, start: datetime.datetime) -> List[Dict[str, str]]:
 _identities: Dict[str, Optional[str]] = {}
 # owner 'system' is root and the daemons, the uids below this: macOS gives its login users 501 and up
 SYSTEM_UID_LIMIT: Final = 500
+# log-traffic's program for a connection Little Snitch could not tie to a program it knows; it applies no rule
+# to one (README, "Learned": a stale pin, a deleted file)
+UNKNOWN_PROGRAM: Final = "#unknown"
+UNKNOWN_WHY: Final = ("Little Snitch did not identify its program, so no rule applies: its file no longer matches "
+                      "a rule's pin ('my-little-snitch upgrade' drops the pin) or was deleted while it ran (until it restarts)")
 
 
 def recall_identities(path: Path) -> Dict[str, str]:
@@ -1950,8 +1955,11 @@ def names_program(spec: object, exe: str) -> bool:
 
 def covers(r: Rule, row: Dict[str, str]) -> bool:
     """Whether the rule R covers the connection ROW of log-traffic: its
-    program, remote, port, protocol, owner and direction."""
+    program, remote, port, protocol, owner and direction. None covers a
+    program Little Snitch did not identify (UNKNOWN_PROGRAM)."""
     exe, parent = row.get("connectingExecutable") or "", row.get("parentAppExecutable") or ""
+    if exe == UNKNOWN_PROGRAM:
+        return False
     if "via" in r:
         if not names_program(r["via"], exe) or not ("process" not in r or names_program(r["process"], parent)):
             return False
@@ -2025,6 +2033,8 @@ class Denied:
 
     @property
     def why(self) -> str:
+        if self.exe == UNKNOWN_PROGRAM:
+            return UNKNOWN_WHY
         return f"{self.allow} covers it, yet Little Snitch denied it" if self.allow else "no deny rule asked for it"
 
     @property
@@ -2144,7 +2154,8 @@ def denies_since(s: Settings, start: datetime.datetime) -> List[Tuple[str, Rule]
 def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     """What Little Snitch denied since the last run that no deny rule asked
     for, naming the allow older than the denial that covers it, if any; a
-    denial only an allow written since covers is left out. Run by the job, it sends each by WATCH_SEND -- once, then every
+    denial only an allow written since covers is left out; a program Little
+    Snitch did not identify is named so, as no rule covers it. Run by the job, it sends each by WATCH_SEND -- once, then every
     WATCH_REPEAT while it keeps happening -- and says the same of what keeps
     it from watching; at a terminal it only shows, and keeps no state."""
     if args:
@@ -4238,6 +4249,53 @@ def t_watch_allow_covers(t: T) -> None:
             f"owner system does not cover uid 501: {posts}")
 
 
+def t_watch_unknown_program(t: T) -> None:
+    """A program Little Snitch did not identify is covered by no rule -- one
+    Mac 2026-12-20 15:09: 'DENIED #unknown (parent Installer) ->
+    self.events.data.microsoft.com:443 (owner root, 8 denied, 15:08:50) --
+    allow 37fa45 of 2024-02-21 12:51 covers it, yet Little Snitch denied
+    it'. The allow's shape here (Installer to data.microsoft.com, 443) is
+    assumed: that Mac's rule was not read. An allow written after such a
+    denial is no rule it lacked either: it is still sent."""
+    global _attended
+    t.passed_roundtrip()
+    ai = t.dir / "my-ai"
+    ai.write_text('#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$(dirname "$0")/posts.log"\n')
+    ai.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\n'
+    write_state(t.dir / "state" / WATCH_LAST, [str(datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc).timestamp())])
+    installer = "/System/Library/CoreServices/Installer.app/Contents/MacOS/Installer"
+    t.model(t.rules() + [
+        {"action": "allow", "process": "path." + installer[1:], "remote-domains": "data.microsoft.com", "ports": "443",
+         "protocol": "tcp", "creationDate": "2024-02-21T11:51:00Z", "modificationDate": "2024-02-21T11:51:00Z"},
+        {"action": "allow", "process": "path." + installer[1:], "remote-domains": "updates.example.com", "ports": "443",
+         "protocol": "tcp", "creationDate": "2026-12-15T09:00:00Z", "modificationDate": "2026-12-15T09:00:00Z"},
+    ])
+    header = TRAFFIC.splitlines()[0]
+    (t.dir / "traffic.csv").write_text(
+        f'{header}\n'
+        f'2026-12-20T14:08:50Z,out,0,13.69.239.72,self.events.data.microsoft.com,6,443,1,8,0,0,"#unknown","{installer}"\n'
+        f'2026-12-10T08:00:00Z,out,0,203.0.113.9,cdn.updates.example.com,6,443,1,2,0,0,"#unknown","{installer}"\n',
+        encoding="utf-8")
+    old = _attended
+    _attended = lambda: False
+    try:
+        rc, _, errs = t.run(["watch"])
+    finally:
+        _attended = old
+    posts = [x for x in ((t.dir / "posts.log").read_text().splitlines() if (t.dir / "posts.log").exists() else [])
+             if "DENIED" in x]
+    to = {host: [x for x in posts if f"-> {host}:" in x]
+          for host in ("self.events.data.microsoft.com", "cdn.updates.example.com")}
+    real = to["self.events.data.microsoft.com"]
+    t.check(rc == 0 and len(real) == 1 and real[0].startswith(f"{SCRIPT_NAME}@")
+            and ": DENIED #unknown (parent Installer) -> self.events.data.microsoft.com:443 (owner root, 8 denied, " in real[0]
+            and f"-- {UNKNOWN_WHY}: {SCRIPT_NAME} log '#unknown' --denied" in real[0] and "covers it" not in real[0],
+            f"no allow named for an unidentified program: [rc {rc}] {posts} {errs}")
+    t.check(len(to["cdn.updates.example.com"]) == 1 and UNKNOWN_WHY in to["cdn.updates.example.com"][0],
+            f"an allow written after the denial: still sent: {posts}")
+
+
 def t_job_failure_is_sent(t: T) -> None:
     """A job run that dies is sent by WATCH_SEND, once per failure, and the
     next run that does not die sends that it recovered -- one Mac 2026-12-17:
@@ -5026,7 +5084,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,
