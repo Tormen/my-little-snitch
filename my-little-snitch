@@ -1784,9 +1784,10 @@ def cmd_log(s: Settings, args: Sequence[str]) -> int:
     # on $PATH (seen: /usr/local's aria2c beside /opt/homebrew's) -- plus the
     # name it connects as (python3: Python). Every match ignores case, as the
     # file system does: `log python` must find the Python.app that connects.
+    # A '/' alone makes no path: tcp/22 is a part of the line, as in `list`.
     pattern: Optional[str] = None
     names: Set[str] = set()
-    if what is not None and ("/" in what or shutil.which(what, path=":".join(
+    if what is not None and (what.startswith("/") or shutil.which(what, path=":".join(
             os.environ.get("PATH", "").split(":") + list(s.program_path)))):
         prog = find_program(s, what)
         OUT.det(f" >>> {what} = {prog.path}")
@@ -2730,8 +2731,9 @@ TRAFFIC
                        out, new connects (when any), DENIED -- bytes with no
                        connects is traffic on an open connection, 0 bytes is
                        nothing moved. A PROCESS name (aria2c) matches every
-                       program of that name, a path that program in all its
-                       versions; anything else is a part of the line.
+                       program of that name, a program's path that program
+                       in all its versions; anything else (tcp/22) is a
+                       part of the line.
                        --since reaches as far back as Little Snitch keeps:
                        on one Mac, 14 months (2025-08-13 on 2026-10-28)
   watch                what Little Snitch denied since the last run that no
@@ -4751,6 +4753,21 @@ def t_log_shows_parent(t: T) -> None:
     t.check("uid" not in out, f"the uid only with -V: {out}")
 
 
+def t_log_port_filter(t: T) -> None:
+    # One Mac, 2026-12-19, a step's `-V log tcp/22 --since 14d`: "ERROR 00022
+    # [1]: 'tcp/22' does not exist" -- a FILTER with a '/' taken for a path,
+    # while `list tcp/22` took it as a part of the line.
+    head = TRAFFIC.split("\n", 1)[0]
+    app = f"{t.cellar}/python@3.15/3.15.0/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python"
+    (t.dir / "traffic.csv").write_text(f"""{head}
+2026-12-07T09:09:30Z,out,501,192.0.2.7,,6,22,1,0,4096,2048,"/usr/bin/ssh","{app}"
+2026-12-07T09:09:31Z,out,501,192.0.2.8,pypi.org,6,443,1,0,9,9,"{app}",
+""", encoding="utf-8")
+    rc, out, errs = t.run(["-V", "log", "tcp/22", "--since", "14d"])
+    t.check(rc == 0 and len(out.splitlines()) == 1 and "192.0.2.7  tcp/22" in out and "uid 501" in out,
+            f"tcp/22 is a part of the line, not a path: {rc} {out} {errs}")
+
+
 def t_errors_have_unique_codes(t: T) -> None:
     source = Path(__file__).read_text(encoding="utf-8")
     codes = Counter(re.findall(r'(?:\berr\("|OUT\.error\(f"ERROR )([0-9]{5})\b', source))
@@ -5009,7 +5026,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,
