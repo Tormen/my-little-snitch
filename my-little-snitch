@@ -30,6 +30,7 @@ import os
 import plistlib
 import pwd
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -2277,12 +2278,13 @@ _LOG_TIME: Final = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)")
 # the alert's panel: 'LSAEventForwardingPanel' (Error) and 'Window <LSAConnectionAlertPanel ...> ordered front'
 # (Info), both seen with each alert looked at (one Mac, 2026-11-16 and 2026-12-09), neither in an hour without one
 _ALERT_PANEL: Final = re.compile(r"LSAEventForwardingPanel|LSAConnectionAlertPanel")
-# a pid lookup is an alert's when its panel line follows within this: 0.13 s and 0.48 s seen
+# a pid lookup is an alert's when its panel line accompanies it within this: 0.13 s and 0.48 s seen
 ALERT_AFTER_LOOKUP: Final = 2.0
+_alert_window: float = ALERT_AFTER_LOOKUP    # the test shortens it
 
 
-def _log_stamp(line: str) -> float:
-    """A log line's time (epoch); now for a line without one."""
+def _log_stamp(line: str) -> Optional[float]:
+    """A log line's time (epoch), or None when the line carries no timestamp."""
     m = _LOG_TIME.match(line)
     if m:
         try:
@@ -2290,7 +2292,7 @@ def _log_stamp(line: str) -> float:
                                               else "%Y-%m-%d %H:%M:%S").timestamp()
         except ValueError:
             pass
-    return time.time()
+    return None
 
 
 def connections_of(s: Settings, pid: int) -> List[str]:
@@ -2335,13 +2337,15 @@ def program_of(pid: int) -> str:
 def cmd_held(s: Settings, args: Sequence[str]) -> int:
     """Each connection Little Snitch holds at an alert, as it happens -- watch
     cannot see one: Little Snitch keeps no row of it. When an alert opens,
-    Little Snitch Agent looks the program up by its pid and then shows the
-    alert's panel, Debug messages that only a running `log stream` sees; a
-    lookup no panel follows (a program merely looked up) is no alert. The
-    connections are lsof's, at the panel. Run by the job, it sends each
-    program once by WATCH_SEND; at a terminal it only shows. It ends when the
-    stream does -- an error, sent once per WATCH_REPEAT -- and launchd starts
-    it again."""
+    Little Snitch Agent shows the alert's panel and usually looks the program
+    up by its pid within ALERT_AFTER_LOOKUP (before or after the panel). A
+    lookup no panel accompanies is no alert; a panel with no lookup before or
+    within ALERT_AFTER_LOOKUP after it is still sent, as '?' (no pid logged)
+    -- the Agent does not always emit a pid lookup for an alert (one Mac,
+    2026-12-21 02:00:22). The connections are lsof's, at the panel. Run by the
+    job, it sends each program once per WATCH_REPEAT by WATCH_SEND; at a
+    terminal it only shows. It ends when the stream does -- an error, sent
+    once per WATCH_REPEAT -- and launchd starts it again."""
     if args:
         err("00072", "held takes nothing")
     prepare_dir(s)
@@ -2350,42 +2354,106 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
     cmd = [s.apple_log, "stream", "--level", "debug", "--style", "compact",
            "--predicate", 'process == "Little Snitch Agent"']
     OUT.msg(f" >>> reading {shlex.join(cmd)}")
-    sent: Set[Tuple[int, str]] = set()
-    looked: Dict[int, float] = {}    # pid -> its first lookup's time (epoch)
+    sent: Dict[Tuple[int, str], float] = {}     # (pid, program) -> last sent (log epoch)
+    looked: Dict[int, float] = {}               # pid -> its first lookup's time (log epoch)
+    last_panel: Optional[float] = None          # last panel line already accounted for (log epoch)
+    pending_panel: Optional[float] = None       # panel awaiting a late pid lookup (log epoch)
+    pending_wall: float = 0.0                   # monotonic time pending_panel arrived
     last = ""
+
+    def emit(text: str) -> None:
+        if attended:
+            OUT.result(shown(text, time.time()))
+        else:
+            deliver(s, [text], time.time())
+
+    def send_pid(pid: int, since: float) -> None:
+        prog = program_of(pid)
+        prev = sent.get((pid, prog))
+        if prev is not None and since - prev < s.watch_repeat:
+            return
+        sent[(pid, prog)] = since
+        conns = ", ".join(connections_of(s, pid)) or "no connection seen by lsof"
+        emit(f"{here}: HELD {os.path.basename(prog) or '?'} (pid {pid}) at an alert since {moment(since)} -- "
+             f"{conns} -- needs a rule from the tool that owns it")
+
+    def flush_pending() -> None:
+        nonlocal pending_panel, last_panel
+        if pending_panel is None:
+            return
+        since = pending_panel
+        pending_panel = None
+        last_panel = since
+        emit(f"{here}: HELD ? (no pid logged) at an alert since {moment(since)} -- "
+             f"alert panel opened with no pid lookup -- needs a rule from the tool that owns it")
+
+    def handle(line: str) -> None:
+        nonlocal last, pending_panel, pending_wall, last_panel
+        stamp = _log_stamp(line)
+        if pending_panel is not None and stamp is not None and stamp - pending_panel > _alert_window:
+            flush_pending()
+        m = _PID_LOOKUP.search(line)
+        if m is not None:
+            at = stamp if stamp is not None else time.time()
+            pid = int(m.group(1))
+            if pending_panel is not None and at - pending_panel <= _alert_window:
+                since = pending_panel
+                pending_panel = None
+                last_panel = since
+                send_pid(pid, since)
+                return
+            if pid not in looked or at - looked[pid] > _alert_window:
+                looked[pid] = at
+            return
+        last = line.strip() or last
+        if not _ALERT_PANEL.search(line):
+            return
+        now = stamp if stamp is not None else time.time()
+        alerts = [(pid, t0) for pid, t0 in looked.items() if now - t0 <= _alert_window]
+        looked.clear()
+        if alerts:
+            pending_panel = None
+            last_panel = now
+            for pid, since in alerts:
+                send_pid(pid, since)
+            return
+        if pending_panel is not None and now - pending_panel <= _alert_window:
+            return
+        if last_panel is not None and now - last_panel <= _alert_window:
+            return
+        pending_panel = now
+        pending_wall = time.monotonic()
+
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                             text=True, errors="replace")
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     except OSError as e:
         why = f"{shlex.join(cmd)} cannot run: {e.strerror or e}"
     else:
         assert p.stdout is not None
-        for line in p.stdout:
-            m = _PID_LOOKUP.search(line)
-            if m is not None:
-                at = _log_stamp(line)
-                pid = int(m.group(1))
-                if pid not in looked or at - looked[pid] > ALERT_AFTER_LOOKUP:
-                    looked[pid] = at
-                continue
-            last = line.strip() or last
-            if not _ALERT_PANEL.search(line):
-                continue
-            now = _log_stamp(line)
-            alerts = [(pid, t0) for pid, t0 in looked.items() if now - t0 <= ALERT_AFTER_LOOKUP]
-            looked.clear()
-            for pid, since in alerts:
-                prog = program_of(pid)
-                if (pid, prog) in sent:
-                    continue
-                sent.add((pid, prog))
-                conns = ", ".join(connections_of(s, pid)) or "no connection seen by lsof"
-                text = (f"{here}: HELD {os.path.basename(prog) or '?'} (pid {pid}) at an alert since {moment(since)} -- "
-                        f"{conns} -- needs a rule from the tool that owns it")
-                if attended:
-                    OUT.result(shown(text, time.time()))
-                else:
-                    deliver(s, [text], time.time())
+        with p.stdout as pipe:
+            fd = pipe.fileno()
+            buf: bytes = b""
+            eof = False
+            while not eof:
+                while b"\n" not in buf:
+                    wait: Optional[float] = None
+                    if pending_panel is not None:
+                        wait = max(0.0, _alert_window - (time.monotonic() - pending_wall))
+                    ready, _, _ = select.select([fd], [], [], wait)
+                    if not ready:
+                        flush_pending()
+                        continue
+                    chunk: bytes = os.read(fd, 4096)
+                    if not chunk:
+                        eof = True
+                        break
+                    buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    handle(raw.decode("utf-8", errors="replace"))
+            if buf:
+                handle(buf.decode("utf-8", errors="replace"))
+            flush_pending()
         why = f"{shlex.join(cmd)} ended [rc {p.wait()}]" + (f": {last[:200]}" if last else "")
     now = time.time()
     failed = read_state(s.backup_dir / HELD_FAILED)
@@ -2765,12 +2833,14 @@ TRAFFIC
                        Snitch keeps no row of it -- held sees it
   held                 each connection Little Snitch holds at an alert, as
                        it happens, with its connections (lsof): Little Snitch
-                       Agent looks the program up by its pid, then shows the
-                       alert's panel, which only a running `log stream
-                       --level debug` sees. Run by its job, it sends each program
-                       once by WATCH_SEND, like watch; at a terminal it only
-                       shows, until Ctrl-C. When the stream ends it says so,
-                       once per WATCH_REPEAT, and launchd starts it again
+                       Agent shows the alert's panel and usually looks the
+                       program up by its pid, which only a running `log stream
+                       --level debug` sees; a panel with no pid lookup is still
+                       sent, as '?' (no pid logged). Run by its job, it sends
+                       each program once per WATCH_REPEAT by WATCH_SEND, like
+                       watch; at a terminal it only shows, until Ctrl-C. When
+                       the stream ends it says so, once per WATCH_REPEAT, and
+                       launchd starts it again
   watch|held --cpu-budget   how their jobs start: as `MY_LOAD run --cores 0
                        --priority 9 "my-little-snitch <verb>" -- ...`, waiting
                        only while my-load's CPU budget is overrun or a run of
@@ -4696,6 +4766,116 @@ def t_held_sends_each_program_once(t: T) -> None:
             proc.wait()
 
 
+def t_held_panel_without_pid(t: T) -> None:
+    """An alert panel with no pid lookup before it is still reported -- the real
+    case: one Mac, 2026-12-21 02:00:22.373, Little Snitch Agent emitted
+    LSAEventForwardingPanel with no matching pid lookup while held ran, and
+    nothing was sent. Covers: (1) panel alone (flushed by later log time and on
+    live stream timeout without EOF), (2) twin panel lines deduplicated for both
+    pid-matched and unknown-pid alerts, (3) a pid lookup arriving within
+    ALERT_AFTER_LOOKUP after the panel, and (4) an already-sent pid re-alerting
+    neither duplicates nor triggers a spurious unknown-pid report, but sends
+    again after WATCH_REPEAT."""
+    global _attended, _alert_window
+    ai = t.dir / "my-ai"
+    ai.write_text("#!/usr/bin/env python3\n"
+                  "import os, sys\n"
+                  "d = os.path.dirname(os.path.abspath(__file__))\n"
+                  "open(os.path.join(d, 'posts.log'), 'a').write(sys.argv[1] + '\\n')\n")
+    ai.chmod(0o755)
+    log = t.dir / "log"
+    log.write_text("#!/usr/bin/env python3\n"
+                   "import os, sys\n"
+                   "d = os.path.dirname(os.path.abspath(__file__))\n"
+                   "sys.stdout.write(open(os.path.join(d, 'stream.txt')).read())\n")
+    log.chmod(0o755)
+    lsof = t.dir / "lsof"
+    lsof.write_text("#!/bin/sh\nexit 1\n")
+    lsof.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{log}"\nLSOF="{lsof}"\n'
+    proc = subprocess.Popen(["/bin/sleep", "60"])
+    agent = "Little Snitch Agent[2286:36b7]"
+    lookup = '_LSCopyMatchingApplications() 0x0 {{"pid"={pid}}}'
+    panel_err = ("Warning: -[NSWindow makeKeyWindow] called on "
+                 "<Little_Snitch_Agent.LSAEventForwardingPanel: 0x75f> windowNumber=e5 "
+                 "which returned NO from -[NSWindow canBecomeKeyWindow].")
+    panel_front = "Window <LSAConnectionAlertPanel: 0x7f8> ordered front"
+    stream = t.dir / "stream.txt"
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    old_att, old_win = _attended, _alert_window
+    _attended = lambda: False
+    try:
+        # 1. The real 2026-12-21 02:00:22.373 case: panel with no pid lookup, twin panel line 0.1 s later
+        #    deduplicated, then a late pid lookup after a second panel at 02:05:00, then same pid re-alerting
+        #    at 02:10:00 (suppressed, no spurious unknown-pid), then same pid after WATCH_REPEAT (next day)
+        stream.write_text(
+            f"2026-12-21 02:00:22.020 Df {agent} [com.apple.Biome:BiomeCascade] Requesting new set donation\n"
+            f"2026-12-21 02:00:22.373 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-21 02:00:22.470 I  {agent} [com.apple.AppKit:Window] {panel_front}\n"
+            f"2026-12-21 02:00:22.754 Df {agent} [com.apple.Biome:BiomeCascade] Requesting new set donation\n"
+            f"2026-12-21 02:00:25.000 Df {agent} [com.obdev.littlesnitch:agent] tick\n"
+            f"2026-12-21 02:05:00.100 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-21 02:05:00.400 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-21 02:10:00.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-21 02:10:00.200 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 03:00:00.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-22 03:00:00.200 E  {agent} [com.apple.AppKit:Window] {panel_err}\n",
+            encoding="utf-8",
+        )
+        rc, _, errs = t.run(["held"])
+        t0 = _log_stamp("2026-12-21 02:00:22.373")
+        t1 = _log_stamp("2026-12-21 02:05:00.100")
+        t2 = _log_stamp("2026-12-22 03:00:00.000")
+        assert t0 is not None and t1 is not None and t2 is not None
+        now_t = time.time()
+        want = [
+            shown(f"{SCRIPT_NAME}@{_host()}: HELD ? (no pid logged) at an alert since {moment(t0)} -- "
+                  f"alert panel opened with no pid lookup -- needs a rule from the tool that owns it", now_t),
+            shown(f"{SCRIPT_NAME}@{_host()}: HELD sleep (pid {proc.pid}) at an alert since {moment(t1)} -- "
+                  f"no connection seen by lsof -- needs a rule from the tool that owns it", now_t),
+            shown(f"{SCRIPT_NAME}@{_host()}: HELD sleep (pid {proc.pid}) at an alert since {moment(t2)} -- "
+                  f"no connection seen by lsof -- needs a rule from the tool that owns it", now_t),
+        ]
+        t.check(rc == 1 and posts()[:3] == want and len(posts()) == 4 and "cannot watch alerts -- " in posts()[3],
+                f"no-pid panel sent once, late pid matched, repeat suppressed, next-day sent: {posts()} {errs}")
+
+        # 2. Live stream timeout: panel arrives with no further lines while stream stays open -- flushed by
+        #    select timeout before EOF (stub waits for the post before exiting, proving it did not wait for EOF)
+        (t.dir / "posts.log").unlink()
+        live_log = t.dir / "live_log"
+        live_log.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys, time\n"
+            "d = os.path.dirname(os.path.abspath(__file__))\n"
+            f"print('2026-12-21 02:00:22.373 E  {agent} [com.apple.AppKit:Window] {panel_err}', flush=True)\n"
+            "deadline = time.monotonic() + 3.0\n"
+            "posts = os.path.join(d, 'posts.log')\n"
+            "while time.monotonic() < deadline:\n"
+            "    if os.path.exists(posts) and 'no pid logged' in open(posts).read():\n"
+            "        sys.exit(0)\n"
+            "    time.sleep(0.05)\n"
+            "print('TIMED_OUT_WAITING_FOR_FLUSH', flush=True)\n"
+        )
+        live_log.chmod(0o755)
+        t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_log}"\nLSOF="{lsof}"\n'
+        _alert_window = 0.15
+        rc, _, errs = t.run(["held"])
+        got = posts()
+        t.check(rc == 1 and got == [want[0]] and "TIMED_OUT_WAITING_FOR_FLUSH" not in errs,
+                f"flushed on live stream timeout before EOF: {got} {errs}")
+    finally:
+        _attended, _alert_window = old_att, old_win
+        proc.kill()
+        proc.wait()
+
+
 def t_remove_and_cleanup(t: T) -> None:
     t.passed_roundtrip()
     _, out, _ = t.run(["list", "pypi"])
@@ -5084,7 +5264,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,

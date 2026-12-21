@@ -299,15 +299,21 @@ default `/usr/sbin/lsof`) and, run by the job, sends it once by `WATCH_SEND`
 
     my-little-snitch@server: HELD curl (pid 76165) at an alert since 13:16:38 -- out tcp 104.20.26.136:443 -- needs a rule from the tool that owns it
 
-- **Only a lookup an alert's panel follows** within 2 s counts: the Agent
-  looks other programs up too, and those are no alert.
+- **Only a lookup an alert's panel accompanies** within 2 s (before or after)
+  counts: the Agent looks other programs up too, and those are no alert.
+- **An alert's panel with no pid lookup** before or within 2 s after it is
+  still sent, as `? (no pid logged)` -- the Agent does not always log a pid
+  lookup for an alert (Learned, 2026-12-21):
+
+    my-little-snitch@server: HELD ? (no pid logged) at an alert since 02:00:22 -- alert panel opened with no pid lookup -- needs a rule from the tool that owns it
+
 - **A connection** is `out` or `in`, its protocol and the remote address and
   port: Little Snitch holds it after the handshake, so `lsof` sees it
   established. `in` is a connection on a port the program listens on --
   derived, not yet seen at an incoming alert. `no connection seen by lsof`
   when there is none.
 - A program gone by the time it is looked up is `?`; the same pid and
-  program is sent once while the stream runs.
+  program is sent once per `WATCH_REPEAT` while the stream runs.
 - **When the stream ends** `held` fails (ERROR 00073, with `log`'s last
   line) and sends `cannot watch alerts -- <why>`, once per `WATCH_REPEAT`;
   launchd starts it again, at most once per `WATCH_INTERVAL`.
@@ -468,6 +474,20 @@ gated run; `my-little-snitch.tests.links` ties a test to what it reaches
 without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
+
+### 2026-12-21 11:32  #FROM:`log show` on Little Snitch Agent and `my-little-snitch held` state on one Mac (look steps 35127f and 875f86)
+
+- At `02:00:22.373`, Little Snitch Agent emitted the Error line
+  `LSAEventForwardingPanel` while holding Homebrew Python connections to a
+  local port for ~8h45m; `my-little-snitch -Q held` and its `log stream
+  --level debug` child had been running continuously for 3.5 days (CPU time
+  advancing, live stream delivering 308 lines in 3 s, queue empty, no error),
+  yet no `HELD` line was sent.
+- `cmd_held` previously dropped any `_ALERT_PANEL` line whose `looked` map
+  held no `"pid"=` lookup within the preceding 2 s. Little Snitch Agent does
+  not always log a `"pid"=` lookup within 2 s before `LSAEventForwardingPanel`,
+  so `held` now waits up to 2 s for a late lookup and otherwise reports
+  `HELD ? (no pid logged)` rather than dropping the alert silently.
 
 ### 2026-12-20 15:09  #FROM:`my-little-snitch watch` (1.12) on one Mac, its line as sent
 
