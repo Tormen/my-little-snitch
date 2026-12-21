@@ -2275,9 +2275,11 @@ def cmd_test_send(s: Settings, args: Sequence[str]) -> int:
 HELD_FAILED: Final = "held.failed"       # in BACKUP_DIR: when held last sent that its stream ended (epoch)
 _PID_LOOKUP: Final = re.compile(r'"pid"=(\d+)')
 _LOG_TIME: Final = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)")
-# the alert's panel: 'LSAEventForwardingPanel' (Error) and 'Window <LSAConnectionAlertPanel ...> ordered front'
-# (Info), both seen with each alert looked at (one Mac, 2026-11-16 and 2026-12-09), neither in an hour without one
-_ALERT_PANEL: Final = re.compile(r"LSAEventForwardingPanel|LSAConnectionAlertPanel")
+# the alert's panel opening: 'LSAEventForwardingPanel' at Error level and 'Window <LSAConnectionAlertPanel ...>
+# ordered front' at Info level -- both seen with each alert looked at (one Mac, 2026-11-16, 2026-12-09, 2026-12-21),
+# neither in an hour without one; matching bare class names also caught Debug click/Cancel chatter and orderOut on
+# close (one Mac, 2026-12-21 13:30:54/56)
+_ALERT_PANEL: Final = re.compile(r" E\s+.*LSAEventForwardingPanel| I\s+.*LSAConnectionAlertPanel.*ordered front")
 # a pid lookup is an alert's when its panel line accompanies it within this: 0.13 s and 0.48 s seen
 ALERT_AFTER_LOOKUP: Final = 2.0
 _alert_window: float = ALERT_AFTER_LOOKUP    # the test shortens it
@@ -4773,9 +4775,10 @@ def t_held_panel_without_pid(t: T) -> None:
     nothing was sent. Covers: (1) panel alone (flushed by later log time and on
     live stream timeout without EOF), (2) twin panel lines deduplicated for both
     pid-matched and unknown-pid alerts, (3) a pid lookup arriving within
-    ALERT_AFTER_LOOKUP after the panel, and (4) an already-sent pid re-alerting
+    ALERT_AFTER_LOOKUP after the panel, (4) an already-sent pid re-alerting
     neither duplicates nor triggers a spurious unknown-pid report, but sends
-    again after WATCH_REPEAT."""
+    again after WATCH_REPEAT, and (5) Debug click/dismiss chatter and Info
+    orderOut lines naming the panel classes do not fire HELD."""
     global _attended, _alert_window
     ai = t.dir / "my-ai"
     ai.write_text("#!/usr/bin/env python3\n"
@@ -4870,6 +4873,25 @@ def t_held_panel_without_pid(t: T) -> None:
         got = posts()
         t.check(rc == 1 and got == [want[0]] and "TIMED_OUT_WAITING_FOR_FLUSH" not in errs,
                 f"flushed on live stream timeout before EOF: {got} {errs}")
+
+        # 3. Non-alert panel chatter (the real case: one Mac, 2026-12-21 13:30:54/56, clicking Cancel on an
+        #    already-open alert panel logged Debug AppKit events naming the panel classes, and orderOut on close):
+        #    must NOT trigger HELD ? (no pid logged)
+        (t.dir / "posts.log").unlink()
+        stream.write_text(
+            f"2026-12-21 13:30:54.718 Db {agent} (AppKit) [com.apple.AppKit:Event] "
+            "sendEvent: mouseUp on <LSAConnectionAlertPanel: 0x7f8>\n"
+            f"2026-12-21 13:30:56.797 Db {agent} (AppKit) [com.apple.AppKit:Event] "
+            "sendAction: cancel on <Little_Snitch_Agent.LSAEventForwardingPanel: 0x75f>\n"
+            f"2026-12-21 13:30:57.040 I  {agent} [com.apple.AppKit:Window] "
+            "Window <LSAConnectionAlertPanel: 0x7f8> ordered out\n",
+            encoding="utf-8",
+        )
+        t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{log}"\nLSOF="{lsof}"\n'
+        rc, _, errs = t.run(["held"])
+        got = posts()
+        t.check(rc == 1 and not any("HELD " in p for p in got),
+                f"Debug click/dismiss chatter and orderOut on alert panels must not fire HELD: {got} {errs}")
     finally:
         _attended, _alert_window = old_att, old_win
         proc.kill()

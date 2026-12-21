@@ -475,6 +475,39 @@ without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
 
+### 2026-12-21 13:42  #FROM:`littlesnitch --help` (Version 7.0, build 8100), `littlesnitch export-model`, `Little Snitch.app` & `Little Snitch Agent.app` `Info.plist` and `Settings.strings` on one Mac (look step a19d83)
+
+- **Closing/cancelling alerts programmatically is not supported safely in Little Snitch 7.0:**
+  - `littlesnitch` exposes 14 subcommands (`capture-traffic`, `debug-categories`,
+    `export-model`, `list-preferences`, `log`, `log-traffic`, `profile`,
+    `read-preference`, `recrypt-config`, `restore-model`, `restrictions`,
+    `rulegroup`, `update-rule-groups`, `write-preference`); none lists,
+    inspects, or cancels open connection alerts.
+  - Neither `Little Snitch.app` nor `Little Snitch Agent.app` ships an
+    AppleScript dictionary (`.sdef` or `NSAppleScriptEnabled`).
+  - Accessibility / GUI scripting is blocked by Little Snitch by default
+    (`allowGUIScripting: 0` in `export-model`), and `Settings.strings` /
+    `SimulatedInputIgnored.strings` warn that enabling GUI scripting lets
+    remote/scripted processes control Little Snitch (e.g., clicking Allow on
+    any alert); clicking `Cancel...` on a terminated-process alert also opens
+    a second confirmation sheet when multiple terminated alerts are queued.
+  - Built-in `confirmAutomatically` (default `0`, 45 s delay) applies to live
+    alerts too and, per `Settings.strings`, automatically **denies**
+    processes without a valid code signature regardless of the configured
+    action.
+
+### 2026-12-21 13:36  #FROM:`log show --info` on Little Snitch Agent and `littlesnitch log-traffic` on one Mac (look step a3ef6c)
+
+- Dismissing an already-open alert panel (clicking `Cancel...` and its
+  confirmation sheet at `13:30:54.718` and `13:30:56.797`, followed by
+  `PostHideProcess`) emitted AppKit Debug (`Db`) events mentioning the alert
+  panel classes, with zero Error `LSAEventForwardingPanel`, zero Info
+  `LSAConnectionAlertPanel ... ordered front`, and zero new held or denied
+  connections.
+- `_ALERT_PANEL` therefore matches only Error-level `LSAEventForwardingPanel`
+  or Info-level `LSAConnectionAlertPanel.*ordered front`, ignoring Debug
+  click/sheet chatter and close (`ordered out`) lines.
+
 ### 2026-12-21 11:32  #FROM:`log show` on Little Snitch Agent and `my-little-snitch held` state on one Mac (look steps 35127f and 875f86)
 
 - At `02:00:22.373`, Little Snitch Agent emitted the Error line
