@@ -475,6 +475,21 @@ without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
 
+### 2026-12-22 01:20  #FROM:`log show --info` on Little Snitch Agent and `my-little-snitch -V log` on one Mac (look steps 4046e3 and 4e0197)
+
+- Five consecutive real connection alerts in 65 s (`01:10:42.376`,
+  `01:10:50.137`, `01:11:32.221`, `01:11:38.400`, `01:11:43.356`) each logged
+  `E  ... Warning: -[NSWindow makeKeyWindow] called on
+  <Little_Snitch_Agent.LSAEventForwardingPanel: ...> windowNumber=14d` with
+  no `"pid"=` lookup (`my-little-snitch 1.15` reported each as `HELD ? (no
+  pid logged)` after 2 s).
+- On every one of the five alerts, the user clicked Allow 3.1–6.8 s later
+  (`trackMouse send action on mouseUp`), and 15–25 ms after the final click
+  `Little Snitch Agent` logged
+  `[com.apple.UIIntelligenceSupport:xpc] agent connection cancelled (details:
+  Session manually canceled)` (`xpc_connection_cancel()`), immediately
+  followed by the allowed traffic in `log-traffic`.
+
 ### 2026-12-21 13:42  #FROM:`littlesnitch --help` (Version 7.0, build 8100), `littlesnitch export-model`, `Little Snitch.app` & `Little Snitch Agent.app` `Info.plist` and `Settings.strings` on one Mac (look step a19d83)
 
 - **Closing/cancelling alerts programmatically is not supported safely in Little Snitch 7.0:**
