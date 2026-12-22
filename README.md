@@ -307,6 +307,14 @@ default `/usr/sbin/lsof`) and, run by the job, sends it once by `WATCH_SEND`
 
     my-little-snitch@server: HELD ? (no pid logged) at an alert since 02:00:22 -- alert panel opened with no pid lookup -- needs a rule from the tool that owns it
 
+- **30 s grace for interactive alerts:** program name and `lsof` connections
+  are captured immediately when the alert panel opens, then held for 30 s.
+  If the alert is answered or closed at the screen within 30 s (Little Snitch
+  Agent logs `agent connection cancelled`, `LSAConnectionAlertPanel ... ordered
+  out`, or `PostHideProcess`), it is dropped silently; unattended alerts still
+  fire within 30 s with the program and sockets captured at open (even if the
+  held process times out before the 30 s passes).
+
 - **A connection** is `out` or `in`, its protocol and the remote address and
   port: Little Snitch holds it after the handshake, so `lsof` sees it
   established. `in` is a connection on a port the program listens on --

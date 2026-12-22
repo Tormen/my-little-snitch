@@ -2280,9 +2280,17 @@ _LOG_TIME: Final = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)")
 # neither in an hour without one; matching bare class names also caught Debug click/Cancel chatter and orderOut on
 # close (one Mac, 2026-12-21 13:30:54/56)
 _ALERT_PANEL: Final = re.compile(r" E\s+.*LSAEventForwardingPanel| I\s+.*LSAConnectionAlertPanel.*ordered front")
+# alert panel dismissed (interactively answered or closed): 'agent connection cancelled' (UIIntelligenceSupport XPC
+# session torn down 15-25 ms after Allow/Deny click, 5/5 alerts on one Mac, 2026-12-22 01:10-01:11), AppKit
+# 'LSAConnectionAlertPanel ... ordered out', or 'PostHideProcess' when Little Snitch Agent hides after Cancel
+_ALERT_DISMISS: Final = re.compile(r"agent connection cancelled|LSAConnectionAlertPanel.*ordered out|PostHideProcess")
 # a pid lookup is an alert's when its panel line accompanies it within this: 0.13 s and 0.48 s seen
 ALERT_AFTER_LOOKUP: Final = 2.0
+# grace window before sending HELD: interactive alerts answered at the screen closed in 3.1-6.8 s (one Mac,
+# 2026-12-22 01:10-01:12); unattended alerts stay open and still fire within 30 s
+ALERT_GRACE: Final = 30.0
 _alert_window: float = ALERT_AFTER_LOOKUP    # the test shortens it
+_alert_grace: float = ALERT_GRACE            # the test shortens it
 
 
 def _log_stamp(line: str) -> Optional[float]:
@@ -2344,10 +2352,13 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
     lookup no panel accompanies is no alert; a panel with no lookup before or
     within ALERT_AFTER_LOOKUP after it is still sent, as '?' (no pid logged)
     -- the Agent does not always emit a pid lookup for an alert (one Mac,
-    2026-12-21 02:00:22). The connections are lsof's, at the panel. Run by the
-    job, it sends each program once per WATCH_REPEAT by WATCH_SEND; at a
-    terminal it only shows. It ends when the stream does -- an error, sent
-    once per WATCH_REPEAT -- and launchd starts it again."""
+    2026-12-21 02:00:22). The program and its lsof connections are captured
+    immediately at the panel, then held for ALERT_GRACE (30 s): an alert
+    dismissed interactively at the screen within ALERT_GRACE is dropped, while
+    an unattended alert fires once ALERT_GRACE passes. Run by the job, it sends
+    each program once per WATCH_REPEAT by WATCH_SEND; at a terminal it only
+    shows. It ends when the stream does -- an error, sent once per
+    WATCH_REPEAT -- and launchd starts it again."""
     if args:
         err("00072", "held takes nothing")
     prepare_dir(s)
@@ -2361,6 +2372,8 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
     last_panel: Optional[float] = None          # last panel line already accounted for (log epoch)
     pending_panel: Optional[float] = None       # panel awaiting a late pid lookup (log epoch)
     pending_wall: float = 0.0                   # monotonic time pending_panel arrived
+    # alerts waiting out _alert_grace: (due_log, due_wall, since, key, text)
+    waiting: List[Tuple[float, float, float, Optional[Tuple[int, str]], str]] = []
     last = ""
 
     def emit(text: str) -> None:
@@ -2369,45 +2382,77 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
         else:
             deliver(s, [text], time.time())
 
-    def send_pid(pid: int, since: float) -> None:
+    def queue_pid(pid: int, since: float, panel_at: float, wall_at: float) -> None:
         prog = program_of(pid)
-        prev = sent.get((pid, prog))
+        key = (pid, prog)
+        prev = sent.get(key)
         if prev is not None and since - prev < s.watch_repeat:
             return
-        sent[(pid, prog)] = since
+        if any(w[3] == key for w in waiting):
+            return
         conns = ", ".join(connections_of(s, pid)) or "no connection seen by lsof"
-        emit(f"{here}: HELD {os.path.basename(prog) or '?'} (pid {pid}) at an alert since {moment(since)} -- "
-             f"{conns} -- needs a rule from the tool that owns it")
+        text = (f"{here}: HELD {os.path.basename(prog) or '?'} (pid {pid}) at an alert since {moment(since)} -- "
+                f"{conns} -- needs a rule from the tool that owns it")
+        waiting.append((panel_at + _alert_grace, wall_at + _alert_grace, since, key, text))
 
-    def flush_pending() -> None:
+    def promote_pending() -> None:
         nonlocal pending_panel, last_panel
         if pending_panel is None:
             return
-        since = pending_panel
+        since, wall_at = pending_panel, pending_wall
         pending_panel = None
         last_panel = since
-        emit(f"{here}: HELD ? (no pid logged) at an alert since {moment(since)} -- "
-             f"alert panel opened with no pid lookup -- needs a rule from the tool that owns it")
+        text = (f"{here}: HELD ? (no pid logged) at an alert since {moment(since)} -- "
+                f"alert panel opened with no pid lookup -- needs a rule from the tool that owns it")
+        waiting.append((since + _alert_grace, wall_at + _alert_grace, since, None, text))
+
+    def flush_waiting(now_log: Optional[float] = None, now_wall: Optional[float] = None, force: bool = False) -> None:
+        keep: List[Tuple[float, float, float, Optional[Tuple[int, str]], str]] = []
+        for item in waiting:
+            due_log, due_wall, since, key, text = item
+            due = (force
+                   or (now_log is not None and now_log >= due_log)
+                   or (now_wall is not None and now_wall >= due_wall))
+            if not due:
+                keep.append(item)
+                continue
+            if key is not None:
+                prev = sent.get(key)
+                if prev is not None and since - prev < s.watch_repeat:
+                    continue
+                sent[key] = since
+            emit(text)
+        waiting[:] = keep
 
     def handle(line: str) -> None:
         nonlocal last, pending_panel, pending_wall, last_panel
         stamp = _log_stamp(line)
-        if pending_panel is not None and stamp is not None and stamp - pending_panel > _alert_window:
-            flush_pending()
+        now_wall = time.monotonic()
+        if pending_panel is not None and (
+            (stamp is not None and stamp - pending_panel > _alert_window)
+            or now_wall >= pending_wall + _alert_window
+        ):
+            promote_pending()
+        flush_waiting(now_log=stamp, now_wall=now_wall)
         m = _PID_LOOKUP.search(line)
         if m is not None:
             at = stamp if stamp is not None else time.time()
             pid = int(m.group(1))
             if pending_panel is not None and at - pending_panel <= _alert_window:
-                since = pending_panel
+                since, wall_at = pending_panel, pending_wall
                 pending_panel = None
                 last_panel = since
-                send_pid(pid, since)
+                queue_pid(pid, since, since, wall_at)
                 return
             if pid not in looked or at - looked[pid] > _alert_window:
                 looked[pid] = at
             return
         last = line.strip() or last
+        if _ALERT_DISMISS.search(line):
+            pending_panel = None
+            last_panel = None
+            waiting.clear()
+            return
         if not _ALERT_PANEL.search(line):
             return
         now = stamp if stamp is not None else time.time()
@@ -2417,14 +2462,14 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
             pending_panel = None
             last_panel = now
             for pid, since in alerts:
-                send_pid(pid, since)
+                queue_pid(pid, since, now, now_wall)
             return
         if pending_panel is not None and now - pending_panel <= _alert_window:
             return
         if last_panel is not None and now - last_panel <= _alert_window:
             return
         pending_panel = now
-        pending_wall = time.monotonic()
+        pending_wall = now_wall
 
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -2438,12 +2483,18 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
             eof = False
             while not eof:
                 while b"\n" not in buf:
-                    wait: Optional[float] = None
+                    deadlines: List[float] = []
                     if pending_panel is not None:
-                        wait = max(0.0, _alert_window - (time.monotonic() - pending_wall))
+                        deadlines.append(pending_wall + _alert_window)
+                    if waiting:
+                        deadlines.append(min(w[1] for w in waiting))
+                    wait: Optional[float] = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
                     ready, _, _ = select.select([fd], [], [], wait)
                     if not ready:
-                        flush_pending()
+                        now_wall = time.monotonic()
+                        if pending_panel is not None and now_wall >= pending_wall + _alert_window:
+                            promote_pending()
+                        flush_waiting(now_wall=now_wall)
                         continue
                     chunk: bytes = os.read(fd, 4096)
                     if not chunk:
@@ -2455,7 +2506,8 @@ def cmd_held(s: Settings, args: Sequence[str]) -> int:
                     handle(raw.decode("utf-8", errors="replace"))
             if buf:
                 handle(buf.decode("utf-8", errors="replace"))
-            flush_pending()
+            promote_pending()
+            flush_waiting(force=True)
         why = f"{shlex.join(cmd)} ended [rc {p.wait()}]" + (f": {last[:200]}" if last else "")
     now = time.time()
     failed = read_state(s.backup_dir / HELD_FAILED)
@@ -2838,10 +2890,13 @@ TRAFFIC
                        Agent shows the alert's panel and usually looks the
                        program up by its pid, which only a running `log stream
                        --level debug` sees; a panel with no pid lookup is still
-                       sent, as '?' (no pid logged). Run by its job, it sends
-                       each program once per WATCH_REPEAT by WATCH_SEND, like
-                       watch; at a terminal it only shows, until Ctrl-C. When
-                       the stream ends it says so, once per WATCH_REPEAT, and
+                       sent, as '?' (no pid logged). Program and connections
+                       are captured at the panel, then held 30 s so alerts
+                       answered at the screen are dropped while unattended ones
+                       still fire within 30 s. Run by its job, it sends each
+                       program once per WATCH_REPEAT by WATCH_SEND, like watch;
+                       at a terminal it only shows, until Ctrl-C. When the
+                       stream ends it says so, once per WATCH_REPEAT, and
                        launchd starts it again
   watch|held --cpu-budget   how their jobs start: as `MY_LOAD run --cores 0
                        --priority 9 "my-little-snitch <verb>" -- ...`, waiting
@@ -4779,7 +4834,7 @@ def t_held_panel_without_pid(t: T) -> None:
     neither duplicates nor triggers a spurious unknown-pid report, but sends
     again after WATCH_REPEAT, and (5) Debug click/dismiss chatter and Info
     orderOut lines naming the panel classes do not fire HELD."""
-    global _attended, _alert_window
+    global _attended, _alert_window, _alert_grace
     ai = t.dir / "my-ai"
     ai.write_text("#!/usr/bin/env python3\n"
                   "import os, sys\n"
@@ -4809,7 +4864,7 @@ def t_held_panel_without_pid(t: T) -> None:
         f = t.dir / "posts.log"
         return f.read_text().splitlines() if f.exists() else []
 
-    old_att, old_win = _attended, _alert_window
+    old_att, old_win, old_grace = _attended, _alert_window, _alert_grace
     _attended = lambda: False
     try:
         # 1. The real 2026-12-21 02:00:22.373 case: panel with no pid lookup, twin panel line 0.1 s later
@@ -4868,7 +4923,7 @@ def t_held_panel_without_pid(t: T) -> None:
         )
         live_log.chmod(0o755)
         t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_log}"\nLSOF="{lsof}"\n'
-        _alert_window = 0.15
+        _alert_window, _alert_grace = 0.10, 0.25
         rc, _, errs = t.run(["held"])
         got = posts()
         t.check(rc == 1 and got == [want[0]] and "TIMED_OUT_WAITING_FOR_FLUSH" not in errs,
@@ -4893,7 +4948,158 @@ def t_held_panel_without_pid(t: T) -> None:
         t.check(rc == 1 and not any("HELD " in p for p in got),
                 f"Debug click/dismiss chatter and orderOut on alert panels must not fire HELD: {got} {errs}")
     finally:
-        _attended, _alert_window = old_att, old_win
+        _attended, _alert_window, _alert_grace = old_att, old_win, old_grace
+        proc.kill()
+        proc.wait()
+
+
+def t_held_grace_drops_dismissed(t: T) -> None:
+    """An alert dismissed interactively within ALERT_GRACE (30 s) is dropped --
+    the real case: one Mac, 2026-12-22 01:10-01:12, five consecutive alerts
+    answered in 3.1-6.8 s each logged 'agent connection cancelled (details:
+    Session manually canceled)' 15-25 ms after Allow, flooding bugfix items.
+    An unattended alert (no dismissal within ALERT_GRACE) still fires with the
+    program and lsof connections captured immediately at panel open, even if
+    the held process exits before ALERT_GRACE expires."""
+    global _attended, _alert_window, _alert_grace
+    ai = t.dir / "my-ai"
+    ai.write_text("#!/usr/bin/env python3\n"
+                  "import os, sys\n"
+                  "d = os.path.dirname(os.path.abspath(__file__))\n"
+                  "open(os.path.join(d, 'posts.log'), 'a').write(sys.argv[1] + '\\n')\n")
+    ai.chmod(0o755)
+    log = t.dir / "log"
+    log.write_text("#!/usr/bin/env python3\n"
+                   "import os, sys\n"
+                   "d = os.path.dirname(os.path.abspath(__file__))\n"
+                   "sys.stdout.write(open(os.path.join(d, 'stream.txt')).read())\n")
+    log.chmod(0o755)
+    proc = subprocess.Popen(["/bin/sleep", "60"])
+    lsof = t.dir / "lsof"
+    lsof.write_text("#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    f"if len(sys.argv) >= 5 and sys.argv[5] == '{proc.pid}':\n"
+                    "    print('p1\\nf5\\nPTCP\\nn203.0.113.10:54321->203.0.113.20:443\\nTST=ESTABLISHED')\n"
+                    "else:\n"
+                    "    sys.exit(1)\n")
+    lsof.chmod(0o755)
+    t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{log}"\nLSOF="{lsof}"\n'
+    agent = "Little Snitch Agent[16581:a2d6]"
+    lookup = '_LSCopyMatchingApplications() 0x0 {{"pid"={pid}}}'
+    panel_err = ("Warning: -[NSWindow makeKeyWindow] called on "
+                 "<Little_Snitch_Agent.LSAEventForwardingPanel: 0xa9144cc80> windowNumber=14d "
+                 "which returned NO from -[NSWindow canBecomeKeyWindow].")
+    cancel_xpc = "[com.apple.UIIntelligenceSupport:xpc] agent connection cancelled (details: Session manually canceled)"
+    stream = t.dir / "stream.txt"
+
+    def posts() -> List[str]:
+        f = t.dir / "posts.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    old_att, old_win, old_grace = _attended, _alert_window, _alert_grace
+    _attended = lambda: False
+    try:
+        # 1. Interactive alerts dismissed in 1 s (< _alert_window), 6.8 s, and 3.1 s (real 2026-12-22 01:10 sequence),
+        #    plus pid-matched alerts dismissed by ordered out and PostHideProcess -> ZERO HELD messages;
+        #    then the SAME pid triggers an unattended alert (no dismissal within 30 s) -> SENT once
+        stream.write_text(
+            # dismissed in 1.0 s (before 2 s lookup window ends)
+            f"2026-12-22 01:10:00.000 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:10:01.000 Df {agent} {cancel_xpc}\n"
+            # dismissed in 6.8 s (after 2 s lookup window, before 30 s grace)
+            f"2026-12-22 01:10:42.376 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:10:45.000 Df {agent} [com.obdev.littlesnitch:agent] tick\n"
+            f"2026-12-22 01:10:49.144 Df {agent} {cancel_xpc}\n"
+            # dismissed in 3.1 s
+            f"2026-12-22 01:10:50.137 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:10:53.220 Df {agent} {cancel_xpc}\n"
+            # pid-matched alert dismissed by ordered out in 4 s
+            f"2026-12-22 01:11:00.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-22 01:11:00.200 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:11:04.000 I  {agent} [com.apple.AppKit:Window] "
+            "Window <LSAConnectionAlertPanel: 0x7f8> ordered out\n"
+            # pid-matched alert dismissed by PostHideProcess in 5 s
+            f"2026-12-22 01:11:10.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-22 01:11:10.200 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:11:15.000 Df {agent} [com.apple.HIServices:default] PostHideProcess: pid=16581\n"
+            # same pid later triggers an unattended alert (stays open > 30 s, no dismissal) -> MUST fire
+            f"2026-12-22 01:12:00.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=proc.pid) + "\n"
+            f"2026-12-22 01:12:00.200 E  {agent} [com.apple.AppKit:Window] {panel_err}\n"
+            f"2026-12-22 01:12:35.000 Df {agent} [com.obdev.littlesnitch:agent] still open\n",
+            encoding="utf-8",
+        )
+        rc, _, errs = t.run(["held"])
+        t_unatt = _log_stamp("2026-12-22 01:12:00.000")
+        assert t_unatt is not None
+        want = shown(f"{SCRIPT_NAME}@{_host()}: HELD sleep (pid {proc.pid}) at an alert since {moment(t_unatt)} -- "
+                     f"out tcp 203.0.113.20:443 -- needs a rule from the tool that owns it", time.time())
+        held_posts = [p for p in posts() if "HELD " in p]
+        t.check(rc == 1 and held_posts == [want],
+                f"5 dismissed alerts dropped, 1 unattended alert sent for same pid: {held_posts} {errs}")
+
+        # 2. Live stream (no EOF): alert dismissed before _alert_grace sends NOTHING even after _alert_grace passes
+        (t.dir / "posts.log").unlink()
+        live_dismiss = t.dir / "live_dismiss"
+        live_dismiss.write_text(
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            f"print('2026-12-22 01:10:42.376 E  {agent} [com.apple.AppKit:Window] {panel_err}', flush=True)\n"
+            "time.sleep(0.12)\n"
+            f"print('2026-12-22 01:10:42.500 Df {agent} {cancel_xpc}', flush=True)\n"
+            "time.sleep(0.30)\n"
+        )
+        live_dismiss.chmod(0o755)
+        t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_dismiss}"\nLSOF="{lsof}"\n'
+        _alert_window, _alert_grace = 0.08, 0.25
+        rc, _, errs = t.run(["held"])
+        t.check(rc == 1 and not any("HELD " in p for p in posts()),
+                f"live stream alert dismissed inside grace sends nothing: {posts()} {errs}")
+
+        # 3. Live stream (no EOF): held process exits DURING _alert_grace (simulated timeout) -> program name and
+        #    lsof connections were captured immediately at panel open, so HELD still reports them after _alert_grace
+        (t.dir / "posts.log").unlink(missing_ok=True)
+        short = subprocess.Popen(["/bin/sleep", "60"])
+        lsof.write_text("#!/usr/bin/env python3\n"
+                        "import sys\n"
+                        f"if len(sys.argv) >= 5 and sys.argv[5] == '{short.pid}':\n"
+                        "    print('p1\\nf5\\nPTCP\\nn203.0.113.10:54321->203.0.113.30:443\\nTST=ESTABLISHED')\n"
+                        "else:\n"
+                        "    sys.exit(1)\n")
+        lsof.chmod(0o755)
+        live_exit = t.dir / "live_exit"
+        live_exit.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, signal, sys, time\n"
+            "d = os.path.dirname(os.path.abspath(__file__))\n"
+            f"print('2026-12-22 01:26:46.000 Db {agent} (LaunchServices) [com.apple.launchservices:default] "
+            + lookup.format(pid=short.pid) + "', flush=True)\n"
+            f"print('2026-12-22 01:26:46.020 E  {agent} [com.apple.AppKit:Window] {panel_err}', flush=True)\n"
+            "time.sleep(0.05)\n"
+            f"os.kill({short.pid}, signal.SIGKILL)\n"
+            "posts = os.path.join(d, 'posts.log')\n"
+            "deadline = time.monotonic() + 3.0\n"
+            "while time.monotonic() < deadline:\n"
+            "    if os.path.exists(posts) and '203.0.113.30:443' in open(posts).read():\n"
+            "        sys.exit(0)\n"
+            "    time.sleep(0.05)\n"
+            "print('TIMED_OUT_WAITING_FOR_GRACE', flush=True)\n"
+        )
+        live_exit.chmod(0o755)
+        t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_exit}"\nLSOF="{lsof}"\n'
+        _alert_window, _alert_grace = 0.08, 0.25
+        rc, _, errs = t.run(["held"])
+        short.wait()
+        t_exit = _log_stamp("2026-12-22 01:26:46.000")
+        assert t_exit is not None
+        want_exit = shown(f"{SCRIPT_NAME}@{_host()}: HELD sleep (pid {short.pid}) at an alert since {moment(t_exit)} -- "
+                          f"out tcp 203.0.113.30:443 -- needs a rule from the tool that owns it", time.time())
+        t.check(rc == 1 and posts() == [want_exit] and "TIMED_OUT_WAITING_FOR_GRACE" not in errs,
+                f"program + lsof captured at open survive process exit during grace: {posts()} {errs}")
+    finally:
+        _attended, _alert_window, _alert_grace = old_att, old_win, old_grace
         proc.kill()
         proc.wait()
 
@@ -5286,7 +5492,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_held_grace_drops_dismissed, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,
