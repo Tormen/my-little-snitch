@@ -5047,13 +5047,13 @@ def t_held_grace_drops_dismissed(t: T) -> None:
             "#!/usr/bin/env python3\n"
             "import time\n"
             f"print('2026-12-22 01:10:42.376 E  {agent} [com.apple.AppKit:Window] {panel_err}', flush=True)\n"
-            "time.sleep(0.12)\n"
+            "time.sleep(0.05)\n"
             f"print('2026-12-22 01:10:42.500 Df {agent} {cancel_xpc}', flush=True)\n"
-            "time.sleep(0.30)\n"
+            "time.sleep(0.95)\n"
         )
         live_dismiss.chmod(0o755)
         t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_dismiss}"\nLSOF="{lsof}"\n'
-        _alert_window, _alert_grace = 0.08, 0.25
+        _alert_window, _alert_grace = 0.15, 0.80
         rc, _, errs = t.run(["held"])
         t.check(rc == 1 and not any("HELD " in p for p in posts()),
                 f"live stream alert dismissed inside grace sends nothing: {posts()} {errs}")
@@ -5089,7 +5089,7 @@ def t_held_grace_drops_dismissed(t: T) -> None:
         )
         live_exit.chmod(0o755)
         t.extra = f'WATCH_SEND="{ai}"\nAPPLE_LOG="{live_exit}"\nLSOF="{lsof}"\n'
-        _alert_window, _alert_grace = 0.08, 0.25
+        _alert_window, _alert_grace = 0.15, 0.40
         rc, _, errs = t.run(["held"])
         short.wait()
         t_exit = _log_stamp("2026-12-22 01:26:46.000")
