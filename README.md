@@ -97,7 +97,10 @@ Snitch pins the new file at its next run, as it did after `allow`.
 `#unknown` has a second source that no rule fixes: a process still running
 from a file an upgrade deleted (a cask's old version folder). Its connections
 are denied until it is restarted; `upgrade` then finds no stale pin (Learned,
-2026-12-17).
+2026-12-17). A third source is an isolated incoming flow on a short-lived
+chrooted daemon worker (`dovecot/imap-login`, `service_count = 1`): logged as
+`#unknown` with `DENIED 1`, `connectCount = 0`, 0 bytes, and 0 stale pins while
+normal traffic keeps flowing under existing allow rules (Learned, 2026-12-25).
 
 REMOTE is a domain (and its hosts), a host with `--host`, addresses with
 `--address` -- one, a pattern (`203.0.113.*`) or a list (`a, b`, as
@@ -482,6 +485,25 @@ gated run; `my-little-snitch.tests.links` ties a test to what it reaches
 without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
+
+### 2026-12-25 01:36  #FROM:`littlesnitch log-traffic` (30 d), `littlesnitch export-model`, `my-little-snitch upgrade`, `codesign -dvv` and dovecot logs on one Mac (look steps f6a4f1, e84aaf, 61eb7e)
+
+- Across 30 days (1,403,202 traffic rows), 4 isolated incoming `tcp/143` or
+  `tcp/993` rows landed as `in #unknown`, `uid 227` (`_dovenull`),
+  `connectCount = 0`, `denyCount = 1`, `byteCountIn = 0`, `byteCountOut = 0`
+  (one on 2026-12-06, three on 2026-12-24/25 across distinct client IPs/ports).
+- All three dovecot binaries (`sbin/dovecot`, `libexec/dovecot/imap-login`,
+  `libexec/dovecot/imap`) were unchanged on disk (ad-hoc linker-signed),
+  `upgrade` reported 0 stale pins, and `export-model` held valid incoming allow
+  rules (`owner: system`) for both `sbin/dovecot` (`useCount` 332 / 4074) and
+  `imap-login` (`useCount` 2 / 49) with no `codeRequirements` pin for them.
+- Over a 3 h sample (42,266 rows), 99.8% of incoming `tcp/143` and `tcp/993`
+  traffic was attributed to `kernel` or `sbin/dovecot` (`uid 0`), and at
+  `00:41:11` the single `#unknown` row fell in the exact second two IDLE IMAP
+  sessions from that client disconnected. Inferred cause: when a short-lived
+  chrooted `imap-login` worker (`_dovenull`, `service_count = 1`) exits before
+  Little Snitch resolves its path, the flow is logged as `#unknown` and denied;
+  no rule or pin change fixes it, and normal sessions continue unaffected.
 
 ### 2026-12-22 01:20  #FROM:`log show --info` on Little Snitch Agent and `my-little-snitch -V log` on one Mac (look steps 4046e3 and 4e0197)
 
