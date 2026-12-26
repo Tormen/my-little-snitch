@@ -486,6 +486,22 @@ without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
 
+### 2026-12-26 10:02  #FROM:`littlesnitch log-traffic` (12 h), `my-little-snitch list codex`, `log show --info` and Codex's `config.toml` on one Mac (look step ed0794)
+
+- `HELD codex ... out tcp 185.199.110.153:443 (x2), 127.0.0.1:<port>`: a
+  `185.199.108-111.153` address is GitHub Pages, shared by many sites, so
+  `held`'s line does not name the host. `log-traffic` does: every codex row
+  at a `.153` address had the host `formulae.brew.sh`.
+- Codex 0.180.0 asks `formulae.brew.sh` for a newer version at its start
+  unless `check_for_update_on_startup = false` stands in the `config.toml` of
+  its `CODEX_HOME`: a setting per home, so a new home starts with the check on.
+- No rule of codex's names `formulae.brew.sh`; its rows carried no denial
+  (`denyCount` 0, 0 bytes in, 352 out).
+
+Inferred: the held process was a Codex started in a fresh `CODEX_HOME` (its
+start and the alert lie within a second; no log ties the pid to its home).
+The fix is the setting in each new home, not an allow rule.
+
 ### 2026-12-25 01:36  #FROM:`littlesnitch log-traffic` (30 d), `littlesnitch export-model`, `my-little-snitch upgrade`, `codesign -dvv` and dovecot logs on one Mac (look steps f6a4f1, e84aaf, 61eb7e)
 
 - Across 30 days (1,403,202 traffic rows), 4 isolated incoming `tcp/143` or
