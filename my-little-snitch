@@ -1440,7 +1440,7 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
         for d, part, why in so.blocking:
             OUT.msg(f" >>> deny {rule_id(d)} is left: it blocks {part}, part of this allow")
             OUT.msg(f"    > {why} in Little Snitch's order; remove it by hand if it is not wanted: "
-                    f"{SCRIPT_NAME} remove {rule_id(d)} go")
+                    f"{SCRIPT_NAME} remove go {rule_id(d)}")
         for d, why in so.losing:
             OUT.det(f"    > deny {rule_id(d)} is left: {show_process(d)}, {show_remote(d)} -- this allow wins ({why})")
     if not add and not gone:
@@ -3503,7 +3503,15 @@ def t_allow_clears_beating_denies(t: T) -> None:
                 and errs.count("would remove") == 2, f"the two that win, and only they: {errs}")
         t.check("a deny beats an allow" in errs and "Priority" in errs, f"each with its reason: {errs}")
         t.check(f"deny {ids[2]} is left: it blocks dl.example.org, part of this allow" in errs
-                and f"remove {ids[2]} go" in errs, f"a host inside, said with its remove line: {errs}")
+                and f"my-little-snitch remove go {ids[2]}\n" in errs, f"a host inside, said with its remove line: {errs}")
+        whole = t.rules()
+        said: List[str] = re.findall(r"my-little-snitch (remove .+)$", errs, re.M)
+        rc, _, gone = t.run(said[0].split())
+        t.check(rc == 0 and ids[2] not in [rule_id(r) for r in t.rules()] and len(t.rules()) == len(whole) - 1,
+                f"the line it says removes that deny: '{said[0]}': rc {rc} {gone}")
+        t.model(whole)
+        for f in (t.dir / "state").glob("*.json"):
+            f.unlink()
         t.check(f"deny {ids[3]} is left: it blocks 192.0.2.7, an address of example.org" in errs, f"#15: {errs}")
         t.check(f"deny {ids[1]} is left: any, example.org -- this allow wins (a program beats any process)" in errs,
                 f"-V: a deny the allow wins over: {errs}")
