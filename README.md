@@ -20,8 +20,10 @@ my-little-snitch edits the exported model and restores it -- carefully, see
 
     my-little-snitch list [<FILTER>]
     my-little-snitch allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>] [--keep-denies]
+    my-little-snitch allow [go] <ID>
     my-little-snitch deny  [go] <PROCESS> <REMOTE> ...
     my-little-snitch remove [go] [<ID>..]
+    my-little-snitch keep [<ID>..]
     my-little-snitch cleanup [go]
     my-little-snitch upgrade [go]
     my-little-snitch log [<PROCESS>|<FILTER>] [--since 1h] [--denied]
@@ -178,9 +180,20 @@ reason to refuse:
         > it wins over this allow: the same program, server, port and owner, and a deny beats an allow
     ERROR 00081 [1]: allow --keep-denies: refused, nothing written -- it would remove deny 1d8939
 
+`allow go <ID>`, the ID of a deny, turns that deny into the same rule as an
+allow: same program, remote, port, protocol, owner, direction and Priority,
+and the deny removed in the same change.
+
 **remove** -- by ID, as arguments or one per line on stdin:
 
     my-little-snitch list python@3.10 | cut -f 1 | my-little-snitch remove go
+
+**keep** -- denies you mean, by ID as for `remove`: neither `cleanup` nor
+`watch` asks about them again. It changes no rule, so it takes no `go`.
+
+    my-little-snitch keep 7e20c4
+     >>> kept: 7e20c4  any  deny  dl.example.org  any  anyone
+        > in /var/db/root/my-little-snitch/kept, not asked about again -- until its line there is deleted
 
 **cleanup** -- the OUTDATED rules, useless because what they name no longer
 exists: exactly the `cleanup?` lines of `list`, removed with `go`. Then each
@@ -191,8 +204,10 @@ with `go` at a terminal it asks, one by one,
         > it keeps dl.example.org blocked, which allow 51a0b3 would let through -- [r]emove it  [k]eep it (asked no more)  [s]kip (ask next time)? k
         > kept: in /var/db/root/my-little-snitch/kept, not asked again
 
-A deny kept is recorded by its ID in `BACKUP_DIR/kept` and is no longer
-marked `blocks?`; an edited rule has a new ID and is asked about again.
+A deny kept -- here or by `keep` -- is recorded by its ID in
+`BACKUP_DIR/kept` and is no longer marked `blocks?`; an edited rule has a new
+ID and is asked about again. What Little Snitch writes into a rule by itself
+(its counters, `modificationDate`, `approved`) leaves the ID as it is.
 Without a terminal, or without `go`, the `blocks?` denies are shown and left.
 
 **upgrade** -- two things a brew upgrade leaves behind. The rules the newest
@@ -238,10 +253,11 @@ the last run on and the rules. A connection counts when Little Snitch denied
 it and no deny rule covers its program (or the app it runs for), remote,
 port, protocol, owner and direction: an alert answered Deny, or Little Snitch
 denying by itself -- a program that needs a rule from the tool that owns it.
-A deny you set on purpose is never reported, even when it was removed before
-the watch ran: a deny in a change's backup dated at or after the denial
-counts as a live one does (a probe that denies, connects and removes the deny
-within seconds). An allow that covers it is named instead, with its date:
+What a deny you set refuses is not reported as such, only asked about once
+when it is a lot (below) -- even when that deny was removed before the watch
+ran: a deny in a change's backup dated at or after the denial counts as a
+live one does (a probe that denies, connects and removes the deny within
+seconds). An allow that covers it is named instead, with its date:
 one older than the denial means the rule was there and Little Snitch denied
 all the same, so no tool lacks a rule; one written after the denial is the
 rule it lacked, there now, and the denial is not reported. Owner `system`
@@ -272,6 +288,27 @@ A program Little Snitch did not identify (`#unknown`) is covered by no rule
   (`no answer within 600 s, stopped -- it may still have delivered`): it may
   have delivered all the same, and then its line arrives twice. my-ai as root
   has taken up to 153 s.
+- **A deny that refuses a lot is asked about once:** 1000 refusals within 12
+  hours, in at least 6 of them, are a program that goes on trying while a
+  deny stops it -- meant, or not. The job then files one task for a person, by
+  `WATCH_TASK_ADD`, with both answers ready to run:
+
+      @server as root, say once whether com.apple.nsurlsessiond may reach example.org (tcp/443): your deny rule refused it 6332 times in the last 12 hours
+      - let it through: my-little-snitch allow go 4c81fe
+      - meant: my-little-snitch keep 4c81fe
+      Why: it goes on trying while it is refused. The first turns this deny into an allow; a deny that is meant stays and is never asked about again.
+
+  While the task is open no run files a second one; the run after either
+  answer closes it, by `WATCH_TASK_DONE`. A task that could not be filed or
+  closed is tried again by the next run. A refusal several denies cover
+  counts for the one Little Snitch prefers. The two commands are the config's,
+  both or neither, empty (no such task) by default; what they must do:
+  - `WATCH_TASK_ADD` gets `--done-when <check> <text>` as its last words, the
+    text of several lines as above, and exits 0 once the task is filed,
+    printing its stamp as `[YYYY-MM-DD_HHMM.SS]`. Without a stamp the task is
+    not filed again either, and the log says to close it by hand.
+  - `WATCH_TASK_DONE` gets `--showed <what was seen> <stamp>` and exits 0 once
+    that task is closed, 3 when it is there no more.
 - **What it cannot watch, it reports too,** by the same path and as often:
   Little Snitch cannot be read, or it kept no traffic at all for
   `WATCH_SILENT` (default `1d`) -- any Mac moves traffic every minute, so an
@@ -295,9 +332,10 @@ A program Little Snitch did not identify (`#unknown`) is covered by no rule
   a cancelled alert leaves no row. `held` sees it.
 - **At a terminal** it prints what it would send, sends nothing and keeps no
   state, so the job's next run still sees it all.
-- Its state -- where the last run's read ended, what it sent, the queue --
+- Its state -- where the last run's read ended, what it sent, the queue, the
+  refusals of the last 12 hours, the open tasks --
   is in `BACKUP_DIR` (`watch.*`), each file written through a temp file and a
-  rename, so a sleep or a power cut leaves nothing torn. It only reads: the
+  rename, so a sleep or a power cut leaves nothing torn. It changes no rule: the
   fix stays with the tool that owns the program, whose `--install` writes
   the rule.
 
@@ -456,7 +494,7 @@ version folder as `*`); `log` shows and matches them as paths.
 `my-little-snitch --create-config` prints it: `LITTLESNITCH`, `BACKUP_DIR`
 (default `$DATA_BASE_DIR/<user>/my-little-snitch`), `BACKUP_KEEP`, `OWNER_DEFAULT`,
 `PROGRAM_PATH`; for `watch` `WATCH_SEND`, `WATCH_REPEAT`, `WATCH_SILENT`,
-`WATCH_SSH_HOST`; for `held` `APPLE_LOG`, `LSOF`; for `--install` `LAUNCHD_PREFIX`,
+`WATCH_SSH_HOST`, `WATCH_TASK_ADD`, `WATCH_TASK_DONE`; for `held` `APPLE_LOG`, `LSOF`; for `--install` `LAUNCHD_PREFIX`,
 `LAUNCHD_DAEMON_DIR`, `LAUNCHCTL`, `WATCH_INTERVAL`, `JOB_PATH`, `WATCH_LOG`
 (default `$LOG_BASE_DIR/<user>/my-little-snitch.log`), `MY_LOAD` (default
 `my-load`, found on `JOB_PATH`); `QUIET`/`VRB`/`DBG`.

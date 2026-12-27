@@ -150,6 +150,14 @@ WATCH_SILENT="1d"
 ## the host my-ai reaches by ssh from this machine (my-ai's SESSION_HOST),
 ## a host name or an address; "" where my-ai stays on this machine
 WATCH_SSH_HOST=""
+## watch: the command that files a task for a person when one deny rule
+## refuses a lot (1000 times within 12 hours, in at least 6 of them), and the
+## one that closes it once answered; both "" = no such task. ADD gets
+## `--done-when <check> <text>` (the text: several lines) as its last words
+## and prints the task's stamp, [YYYY-MM-DD_HHMM.SS]; DONE gets `--showed
+## <what was seen> <stamp>`, and exits 3 when that task is there no more
+WATCH_TASK_ADD=""
+WATCH_TASK_DONE=""
 
 ## held: macOS's log command, whose stream of Little Snitch Agent's messages
 ## it reads, and lsof, which names a held program's connections
@@ -195,6 +203,8 @@ class Settings:
     watch_repeat: int           # seconds
     watch_silent: int           # seconds
     watch_ssh_host: str
+    watch_task_add: Tuple[str, ...]     # the command's words; none: no task is filed
+    watch_task_done: Tuple[str, ...]    # none exactly when watch_task_add is
     apple_log: str
     lsof: str
     launchd_prefix: str
@@ -405,6 +415,17 @@ def command_of(value: str, key: str, where: str) -> Tuple[str, ...]:
     return words
 
 
+def task_commands_of(add: str, done: str, where: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """WATCH_TASK_ADD and WATCH_TASK_DONE as words, or neither: a task filed
+    and never closed would ask for good."""
+    if bool(add.strip()) != bool(done.strip()):
+        err("00083", f"{where}: WATCH_TASK_ADD='{add}', WATCH_TASK_DONE='{done}' -- both or neither: "
+                     "what the one files, the other closes")
+    if not add.strip():
+        return (), ()
+    return command_of(add, "WATCH_TASK_ADD", where), command_of(done, "WATCH_TASK_DONE", where)
+
+
 @phase("reading the config")
 def load_settings(override: Optional[str]) -> Settings:
     """The config: the defaults, then <FILE>.GLOBAL, then <FILE> on top."""
@@ -434,6 +455,7 @@ def load_settings(override: Optional[str]) -> Settings:
             if key not in defaults:
                 OUT.warn(f"{p}: {key} is not a {SCRIPT_NAME} setting -- ignored ('{SCRIPT_NAME} --create-config' lists them)")
     where = " + ".join(str(p) for p in files)
+    task_add, task_done = task_commands_of(names["WATCH_TASK_ADD"], names["WATCH_TASK_DONE"], where)
     return Settings(
         files=tuple(files), littlesnitch=names["LITTLESNITCH"], backup_dir=Path(names["BACKUP_DIR"]),
         backup_keep=count_of(names["BACKUP_KEEP"], "BACKUP_KEEP", where),
@@ -442,7 +464,8 @@ def load_settings(override: Optional[str]) -> Settings:
         watch_send=command_of(names["WATCH_SEND"], "WATCH_SEND", where),
         watch_repeat=seconds_of(names["WATCH_REPEAT"], "WATCH_REPEAT", where),
         watch_silent=seconds_of(names["WATCH_SILENT"], "WATCH_SILENT", where),
-        watch_ssh_host=names["WATCH_SSH_HOST"], apple_log=names["APPLE_LOG"], lsof=names["LSOF"], launchd_prefix=names["LAUNCHD_PREFIX"],
+        watch_ssh_host=names["WATCH_SSH_HOST"], watch_task_add=task_add, watch_task_done=task_done,
+        apple_log=names["APPLE_LOG"], lsof=names["LSOF"], launchd_prefix=names["LAUNCHD_PREFIX"],
         launchd_daemon_dir=Path(names["LAUNCHD_DAEMON_DIR"]), launchctl=names["LAUNCHCTL"],
         watch_interval=seconds_of(names["WATCH_INTERVAL"] + "s", "WATCH_INTERVAL", where),
         job_path=names["JOB_PATH"], watch_log=Path(names["WATCH_LOG"]), my_load=names["MY_LOAD"],
@@ -494,13 +517,16 @@ def rules_of(model: Dict[str, object]) -> List[Rule]:
     return cast(List[Rule], model["rules"])
 
 
+SETTLING: Final = (*COUNTERS, "modificationDate", "approved")     # what Little Snitch rewrites by itself after a restore
+
+
 def rule_key(r: Rule) -> str:
-    """The rule without what Little Snitch counts by itself."""
-    return json.dumps({k: v for k, v in r.items() if k not in COUNTERS}, sort_keys=True)
+    """The rule without what Little Snitch writes by itself."""
+    return json.dumps({k: v for k, v in r.items() if k not in SETTLING}, sort_keys=True)
 
 
 def rule_id(r: Rule) -> str:
-    """6 hex: the same from one export to the next, since a rule has no id of its own."""
+    """6 hex: the same until the rule is edited, since a rule has no id of its own."""
     return hashlib.sha256(rule_key(r).encode()).hexdigest()[:6]
 
 
@@ -768,7 +794,6 @@ def prepare_dir(s: Settings) -> None:
 
 
 ROUNDTRIP_OK: Final = "roundtrip.ok"
-SETTLING: Final = (*COUNTERS, "modificationDate", "approved")
 
 
 def moved_rules(before: List[Rule], again: List[Rule]) -> List[str]:
@@ -778,8 +803,7 @@ def moved_rules(before: List[Rule], again: List[Rule]) -> List[str]:
     (which the restore ends anyway) -- or a run of several changes trips over
     its own previous one."""
     def keys(rules: List[Rule]) -> List[str]:
-        return sorted(json.dumps({k: v for k, v in r.items() if k not in SETTLING}, sort_keys=True)
-                      for r in rules if not temporary(r))
+        return sorted(rule_key(r) for r in rules if not temporary(r))
     was, now = keys(before), keys(again)
     return [f"new {k}" for k in now if k not in was] + [f"gone {k}" for k in was if k not in now]
 
@@ -1168,7 +1192,7 @@ def allow_line(r: Rule, path: str) -> Optional[str]:
     return shlex.join(words)
 
 
-KEPT: Final = "kept"     # in BACKUP_DIR: the IDs of the blocking denies cleanup was told to keep
+KEPT: Final = "kept"     # in BACKUP_DIR: the IDs of the denies meant to stay: cleanup and watch ask about none of them
 
 
 def read_kept(s: Settings) -> Set[str]:
@@ -1285,7 +1309,8 @@ def parse_rule_args(verb: str, args: Sequence[str]) -> RuleArgs:
         a.go = True
         rest = rest[1:]
     if len(rest) != 2:
-        err("00034", f"{verb} [go] <PROCESS> <REMOTE> -- e.g. {SCRIPT_NAME} {verb} aria2c any")
+        err("00034", f"{verb} [go] <PROCESS> <REMOTE> -- e.g. {SCRIPT_NAME} {verb} aria2c any"
+                     + (f"; or {verb} [go] <ID>, a deny's" if verb == "allow" else ""))
     a.process = rest[0]
     a.kind, a.remote = remote_of(verb, rest[1], kind_flags)
     if len(set(protocols)) > 1:
@@ -1352,6 +1377,12 @@ def stored_form(p: Program) -> Program:
         *p.notes, "named by its code identity, as Little Snitch's alert writes a signed program, so upgrades keep the rule"))
 
 
+def written_now() -> Rule:
+    """What a rule made now says of its making."""
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"origin": "frontend", "creationDate": now, "modificationDate": now}
+
+
 def new_rule(s: Settings, action: str, a: RuleArgs) -> Tuple[Rule, Program, Optional[Program], str]:
     """The rule as Little Snitch's alert writes it, and its programs as it
     names them. With a via program (curl, run by a script), a script PROCESS
@@ -1360,7 +1391,6 @@ def new_rule(s: Settings, action: str, a: RuleArgs) -> Tuple[Rule, Program, Opti
     prog = find_program(s, a.process)
     via = find_program(s, a.via) if a.via else None
     owner_fields, owner_shown = find_owner(s, a.owner)
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     r: Rule = {"action": action}
     if a.incoming:
         r["direction"] = "incoming"
@@ -1382,7 +1412,7 @@ def new_rule(s: Settings, action: str, a: RuleArgs) -> Tuple[Rule, Program, Opti
     elif a.protocol != "tcp":
         r["protocol"] = a.protocol
     r.update(owner_fields)
-    r.update({"origin": "frontend", "creationDate": now, "modificationDate": now})
+    r.update(written_now())
     return r, prog, via, owner_shown
 
 
@@ -1406,6 +1436,9 @@ def terminal_twin(r: Rule, a: RuleArgs, path: str) -> Optional[Rule]:
 
 
 def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
+    go = args[:1] == ["go"]
+    if action == "allow" and len(args) == 1 + go and _ID.fullmatch(args[-1]):
+        return allow_denied(s, go, args[-1])
     a = parse_rule_args(action, args)
     r, prog, via, _ = new_rule(s, action, a)
     for label, p in (("process", prog), ("via", via)):
@@ -1420,7 +1453,34 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
         wanted.append((twin, f"{name} is not signed: run from a terminal, it is '<terminal> via {name}' "
                              f"to Little Snitch, which does not apply {name}'s own rule there"))
     wanted.append((r, ""))      # last: the rule asked for is the newest in the model
+    return write_rules(s, action, a, args, load_rules(s), wanted, a.via or (a.remote if a.process == "any" else a.process))
+
+
+def allow_denied(s: Settings, go: bool, deny_id: str) -> int:
+    """`allow [go] <ID>`: the deny DENY_ID turned into the same rule as an
+    allow, in one change. No twin for a terminal: it lets through what the
+    deny refused, nothing beside it."""
     rules = load_rules(s)
+    deny = rules_named(rules, [deny_id])[0]
+    if deny.get("action") != "deny" or deny.get("disabled"):
+        err("00082", f"allow [go] <ID> takes a deny that is on -- {deny_id} is: {rule_cols(deny)}")
+    r: Rule = {k: deny[k] for k in (*SAME_FIELDS, "priority") if k in deny and k != "disabled"}
+    r.update({"action": "allow", **written_now()})
+    _, servers = _remote(deny)
+    stored = str(deny.get("via") or deny.get("process") or "any")
+    program = os.path.basename(show_program(stored))
+    if stored.startswith("identifier."):
+        program = program.rsplit(".", 1)[-1]        # com.apple.curl connects as curl
+    return write_rules(s, "allow", RuleArgs(go=go), [deny_id], rules, [(r, "")],
+                       servers[0] if len(servers) == 1 else program)
+
+
+def write_rules(s: Settings, action: str, a: RuleArgs, args: Sequence[str], rules: List[Rule],
+                wanted: List[Tuple[Rule, str]], proof: str) -> int:
+    """The rules WANTED (each with its note) added to RULES and, for an
+    allow, the denies that would win over it removed, in one change -- only
+    shown without a.go. ARGS is the call as typed, PROOF the word by which
+    `log` finds its connections."""
     add: List[Tuple[Rule, str]] = []
     gone: Dict[str, Rule] = {}
     for w, note in wanted:
@@ -1464,7 +1524,7 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
     if gone:
         OUT.msg(f"    > removed {len(gone)} deny(s); all of it is in {done.backup}" + ("" if add else count))
     OUT.msg(f"    > stored and read back -- proven only by a connection it lets through: "
-            f"{SCRIPT_NAME} log {shlex.quote(a.via or (a.remote if a.process == 'any' else a.process))}")
+            f"{SCRIPT_NAME} log {shlex.quote(proof)}")
     if not gone:
         OUT.det(f"    > the rules before: {done.backup}")
     return 0
@@ -1479,6 +1539,28 @@ def ids_from(args: Sequence[str]) -> List[str]:
         return []
     with phase("reading the IDs on stdin"):
         return [line.split()[0] for line in sys.stdin.read().splitlines() if line.strip()]
+
+
+_ID: Final = re.compile(r"[0-9a-f]{6}")
+
+
+def ids_asked(usage: str, args: Sequence[str]) -> List[str]:
+    """The IDs a verb was given (ids_from), each one once; USAGE is its call."""
+    ids = ids_from(args)
+    if not ids:
+        err("00036", f"{usage} -- or the IDs on stdin: {SCRIPT_NAME} list x | cut -f 1 | {SCRIPT_NAME} {usage.split()[0]}")
+    bad = [i for i in ids if not _ID.fullmatch(i)]
+    if bad:
+        err("00037", f"not an ID (6 hex digits, the first column of 'list'): {' '.join(bad[:5])}")
+    return list(dict.fromkeys(ids))
+
+
+def rules_named(rules: List[Rule], ids: List[str]) -> List[Rule]:
+    by_id = {rule_id(r): r for r in rules}
+    unknown = [i for i in ids if i not in by_id]
+    if unknown:
+        err("00038", f"no rule with ID {' '.join(unknown[:5])} -- 'list' again: a changed rule has a new ID")
+    return [by_id[i] for i in ids]
 
 
 def remove_rules(s: Settings, verb: str, go: bool, pick: Callable[[List[Rule]], List[Rule]]) -> int:
@@ -1502,21 +1584,25 @@ def remove_rules(s: Settings, verb: str, go: bool, pick: Callable[[List[Rule]], 
 
 def cmd_remove(s: Settings, args: Sequence[str]) -> int:
     go = args[:1] == ["go"]
-    ids = ids_from(args[1:] if go else args)
-    if not ids:
-        err("00036", f"remove [go] <ID>.. -- or the IDs on stdin: {SCRIPT_NAME} list x | cut -f 1 | {SCRIPT_NAME} remove")
-    bad = [i for i in ids if not re.fullmatch(r"[0-9a-f]{6}", i)]
-    if bad:
-        err("00037", f"not an ID (6 hex digits, the first column of 'list'): {' '.join(bad[:5])}")
+    ids = ids_asked("remove [go] <ID>..", args[1:] if go else args)
+    return remove_rules(s, "remove", go, lambda rules: rules_named(rules, ids))
 
-    def pick(rules: List[Rule]) -> List[Rule]:
-        by_id = {rule_id(r): r for r in rules}
-        unknown = [i for i in ids if i not in by_id]
-        if unknown:
-            err("00038", f"no rule with ID {' '.join(unknown[:5])} -- 'list' again: a changed rule has a new ID")
-        return [by_id[i] for i in dict.fromkeys(ids)]
 
-    return remove_rules(s, "remove", go, pick)
+def cmd_keep(s: Settings, args: Sequence[str]) -> int:
+    """Denies marked as meant, as cleanup's k does: neither cleanup nor watch
+    asks about them again. At once, no go: a line in KEPT, no rule changed."""
+    ids = ids_asked("keep <ID>..", args)
+    chosen = rules_named(load_rules(s), ids)
+    other = [i for i, r in zip(ids, chosen) if r.get("action") != "deny"]
+    if other:
+        err("00084", f"keep takes denies -- no deny: {' '.join(other[:5])}")
+    kept = read_kept(s)
+    prepare_dir(s)
+    write_kept(s, kept | set(ids))
+    for i, r in zip(ids, chosen):
+        OUT.msg(f" >>> {'kept already' if i in kept else 'kept'}: {rule_line(r)}")
+    OUT.msg(f"    > in {s.backup_dir / KEPT}, not asked about again -- until its line there is deleted")
+    return 0
 
 
 def _attended_tty() -> bool:
@@ -1890,6 +1976,8 @@ WATCH_SEEN: Final = "watch.seen"         # key TAB first TAB sent TAB denied, pe
 WATCH_TRAFFIC: Final = "watch.traffic"   # when a run last read any traffic (epoch)
 WATCH_QUEUE: Final = "watch.queue"       # queued TAB retries TAB line, per message not yet delivered
 WATCH_IDENTITIES: Final = "watch.identities"   # path TAB code identity, per signed program a run read
+WATCH_REFUSED: Final = "watch.refused"   # deny ID TAB hour (2026-12-26T14, UTC) TAB its refusals in that hour
+WATCH_ASKED: Final = "watch.asked"       # deny ID TAB its task's stamp, per task filed and not yet closed
 # how long WATCH_SEND may take before it counts as not sent: a send past it may still deliver, and the line queued
 # for the next run then arrives twice -- so far above the slowest send seen (my-ai as root on one Mac, 153 s)
 SEND_TIMEOUT: Final = 600
@@ -2070,27 +2158,41 @@ def _host() -> str:
     return socket.gethostname().split(".")[0]
 
 
-def send_line(s: Settings, line: str) -> Tuple[bool, str]:
-    """WATCH_SEND with LINE as its last word: whether it went out, and why
-    not. The command is the config's alone, so the tool knows nothing of
-    who receives the line or how. It runs from / -- a sender that becomes
-    another user (my-ai, run by root) refuses a folder that user cannot
-    enter -- and its first word, a bare name, is found on JOB_PATH only --
-    the PATH the job runs with -- so a run at a terminal finds what the job
-    finds."""
-    name, *rest = s.watch_send
+@dataclass(frozen=True)
+class Ran:
+    """How a command of the config ended."""
+
+    rc: Optional[int]       # None: not started, or stopped
+    said: str               # its stdout, then its stderr
+    why: str                # '[rc 1] <its last line>', or why there is no rc
+
+
+def run_configured(s: Settings, command: Tuple[str, ...], *words: str) -> Ran:
+    """A command of the config with WORDS after its own. The command is the
+    config's alone, so the tool knows nothing of who receives the words or
+    how. It runs from / -- a sender that becomes another user (my-ai, run by
+    root) refuses a folder that user cannot enter -- and its first word, a
+    bare name, is found on JOB_PATH only -- the PATH the job runs with -- so
+    a run at a terminal finds what the job finds."""
+    name, *rest = command
     prog = name if "/" in name else shutil.which(name, path=s.job_path)
     if not prog:
-        return False, f"no {name} on JOB_PATH"
+        return Ran(None, "", f"no {name} on JOB_PATH")
     try:
-        r = subprocess.run([prog, *rest, line], cwd="/", capture_output=True, text=True, timeout=SEND_TIMEOUT,
+        r = subprocess.run([prog, *rest, *words], cwd="/", capture_output=True, text=True, timeout=SEND_TIMEOUT,
                            stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return False, f"no answer within {SEND_TIMEOUT} s, stopped -- it may still have delivered"
+        return Ran(None, "", f"no answer within {SEND_TIMEOUT} s, stopped -- it may still have delivered")
     except OSError as e:
-        return False, str(e)
-    said = (r.stderr or r.stdout).strip().splitlines()
-    return r.returncode == 0, f"[rc {r.returncode}] {said[-1] if said else ''}".strip()
+        return Ran(None, "", str(e))
+    last = (r.stderr or r.stdout).strip().splitlines()
+    return Ran(r.returncode, f"{r.stdout}\n{r.stderr}", f"[rc {r.returncode}] {last[-1] if last else ''}".strip())
+
+
+def send_line(s: Settings, line: str) -> Tuple[bool, str]:
+    """WATCH_SEND with LINE as its last word: whether it went out, and why not."""
+    ran = run_configured(s, s.watch_send, line)
+    return ran.rc == 0, ran.why
 
 
 def deliver(s: Settings, lines: List[str], now: float) -> None:
@@ -2168,6 +2270,102 @@ def denies_since(s: Settings, start: datetime.datetime) -> List[Tuple[str, Rule]
     return found
 
 
+# a deny refuses a lot: BUSY_REFUSALS within the BUSY_WINDOW latest hours, in at least BUSY_HOURS of them -- a program
+# that goes on trying, not one burst. On three Macs over 14 days, 4 denies reached it (the least of them refused 6065
+# times in 12 hours); the busiest of all the others, 771
+BUSY_REFUSALS: Final = 1000
+BUSY_WINDOW: Final = 12
+BUSY_HOURS: Final = 6
+Refused = Dict[str, Dict[str, int]]     # deny ID -> hour -> refusals
+_STAMP: Final = re.compile(r"\[(\d{4}-\d\d-\d\d_\d{4}\.\d\d)\]")
+
+
+def refusing(denies: List[Rule]) -> Rule:
+    """Of the denies covering one connection, the one Little Snitch prefers:
+    the refusal counts for that one alone. Of two it orders neither way,
+    always the same one."""
+    best, *others = sorted(denies, key=lambda d: (not d.get("priority"), rule_id(d)))
+    for d in others:
+        if covers_but_server(best, d) and _contains(best, d) and not precedence(best, d)[0]:
+            best = d
+    return best
+
+
+def busy_task(deny: Rule, refused: int) -> str:
+    """The task a person reads: what goes on, the two answers ready to run, why."""
+    def named(p: object) -> str:
+        return os.path.basename(show_program(p)) if p else "any program"
+    i = rule_id(deny)
+    who = named(deny.get("process")) + (f" via {named(deny['via'])}" if "via" in deny else "")
+    where = "any server" if show_remote(deny) == "any" else show_remote(deny)
+    port = "" if show_port(deny) == "any" else f" ({show_port(deny)})"
+    ask = f"{where} may reach {who}" if deny.get("direction") == "incoming" else f"{who} may reach {where}"
+    return (f"@{_host()} as root, say once whether {ask}{port}: "
+            f"your deny rule refused it {refused} times in the last {BUSY_WINDOW} hours\n"
+            f"- let it through: {SCRIPT_NAME} allow go {i}\n"
+            f"- meant: {SCRIPT_NAME} keep {i}\n"
+            "Why: it goes on trying while it is refused. The first turns this deny into an allow; "
+            "a deny that is meant stays and is never asked about again.")
+
+
+@phase("asking about the denies that refuse a lot")
+def ask_about_busy(s: Settings, denies: List[Rule], fresh: Refused, now: float) -> None:
+    """One task (WATCH_TASK_ADD) per deny that refuses a lot, FRESH being
+    this run's refusals; closed (WATCH_TASK_DONE) once the deny is kept or no
+    longer there. A task filed is held in WATCH_ASKED till then, so no run
+    files a second one; a command that failed is run again by the next run."""
+    if not s.watch_task_add:
+        return
+    kept = read_kept(s)
+    live = {rule_id(d): d for d in denies}
+    oldest = f"{datetime.datetime.fromtimestamp(now - (BUSY_WINDOW - 1) * 3600, datetime.timezone.utc):%Y-%m-%dT%H}"
+    counted: Refused = {i: dict(hours) for i, hours in fresh.items()}
+    for line in read_state(s.backup_dir / WATCH_REFUSED):
+        i, hour, n = line.split("\t")
+        hours = counted.setdefault(i, {})
+        hours[hour] = hours.get(hour, 0) + int(n)
+    refused: Refused = {i: {h: n for h, n in hours.items() if h >= oldest} for i, hours in counted.items()
+                        if i in live and i not in kept}
+    write_state(s.backup_dir / WATCH_REFUSED, [f"{i}\t{h}\t{n}" for i, hours in refused.items() for h, n in hours.items()])
+    asked: Dict[str, str] = {}
+    for line in read_state(s.backup_dir / WATCH_ASKED):
+        i, _, stamp = line.partition("\t")
+        asked[i] = stamp
+
+    def hold() -> None:
+        write_state(s.backup_dir / WATCH_ASKED, [f"{i}\t{stamp}" for i, stamp in asked.items()])
+
+    for i, stamp in list(asked.items()):
+        if i in live and i not in kept:
+            continue
+        what = f"deny {i} is " + ("kept, as meant" if i in live else "no longer there")
+        if stamp:
+            seen = f"{_host()} {datetime.datetime.fromtimestamp(now):%Y-%m-%d %H:%M:%S}: {what}"
+            ran = run_configured(s, s.watch_task_done, "--showed", seen, stamp)
+            if ran.rc not in (0, 3):
+                OUT.warn(f"{what}, its task not closed, tried again at the next run: {ran.why}")
+                continue
+            OUT.msg(f" >>> {what}: its task is closed")
+        else:
+            OUT.warn(f"{what}: close its task by hand -- WATCH_TASK_ADD printed no stamp for it")
+        del asked[i]
+        hold()
+    for i, hours in refused.items():
+        total = sum(hours.values())
+        if i in asked or total < BUSY_REFUSALS or len(hours) < BUSY_HOURS:
+            continue
+        ran = run_configured(s, s.watch_task_add, "--done-when",
+                             f"on {_host()}, as root, one of its two commands ran: the next watch run then closes it by itself",
+                             busy_task(live[i], total))
+        if ran.rc != 0:
+            OUT.warn(f"deny {i} refused {total} times, its task not filed, tried again at the next run: {ran.why}")
+            continue
+        found = _STAMP.search(ran.said)
+        asked[i] = found.group(1) if found else ""      # filed all the same: held, or every run would file it again
+        hold()
+        OUT.msg(f" >>> deny {i} refused {total} times: task filed [{asked[i] or 'no stamp'}]")
+
+
 @phase("watching what Little Snitch denied")
 def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     """What Little Snitch denied since the last run that no deny rule asked
@@ -2175,7 +2373,8 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     denial only an allow written since covers is left out; a program Little
     Snitch did not identify is named so, as no rule covers it. Run by the job, it sends each by WATCH_SEND -- once, then every
     WATCH_REPEAT while it keeps happening -- and says the same of what keeps
-    it from watching; at a terminal it only shows, and keeps no state."""
+    it from watching, and asks a person about a deny that refuses a lot; at a
+    terminal it only shows, and keeps no state."""
     if args:
         err("00064", "watch takes nothing")
     prepare_dir(s)
@@ -2217,11 +2416,17 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
     denies = [r for r in live if r.get("action") == "deny"]
     allows = [r for r in live if r.get("action") == "allow"]
     found: Dict[str, Denied] = {}
+    refused: Refused = {}
     earlier: Optional[List[Tuple[str, Rule]]] = None     # read only for a denial no deny rule covers now
     with phase("matching the denied connections against the rules"):
         for row in rows:
             n = int(row.get("denyCount") or 0)
-            if not n or any(covers(r, row) for r in denies):
+            if not n:
+                continue
+            covering = [r for r in denies if covers(r, row)]
+            if covering:
+                hours, hour = refused.setdefault(rule_id(refusing(covering)), {}), row["date"][:13]
+                hours[hour] = hours.get(hour, 0) + n
                 continue
             if earlier is None:
                 earlier = denies_since(s, start)
@@ -2264,6 +2469,8 @@ def cmd_watch(s: Settings, args: Sequence[str]) -> int:
                           f"{datetime.datetime.fromtimestamp(float(traffic[0])):%Y-%m-%d %H:%M} (traffic history off?)")
     queued = read_state(s.backup_dir / WATCH_QUEUE)
     finish()
+    if not attended:
+        ask_about_busy(s, denies, refused, now)
     span = f"{start.astimezone():%H:%M:%S}-{datetime.datetime.fromtimestamp(now):%H:%M:%S}"
     new = sum(1 for line in messages if " DENIED " in line)
     tail = ""
@@ -2807,6 +3014,7 @@ RULES
                        rules for 3.15 only), the allow go lines that carry
                        them over -- or upgrade, for all of them
   allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>] [--keep-denies]
+  allow [go] <ID>      turns the deny <ID> into the same rule as an allow
   deny  [go] <PROCESS> <REMOTE> ...
                        shows the rule it would add; with go, adds it and
                        says its ID (one already there is said with its ID,
@@ -2851,6 +3059,9 @@ RULES
   remove [go] [<ID>..] shows the rules; with go, removes them. IDs as
                        arguments or one per line on stdin:
                          {SCRIPT_NAME} list python@3.10 | cut -f 1 | {SCRIPT_NAME} remove go
+  keep <ID>..          marks denies as meant: cleanup and watch ask about
+                       them no more. At once, no go: it changes no rule.
+                       IDs as for remove
   cleanup [go]         the OUTDATED rules -- useless, since what they name
                        no longer exists: every 'cleanup?' line of list.
                        Shows them; with go, removes them. Then each
@@ -2905,7 +3116,13 @@ TRAFFIC
                        that does not die sends that it recovered -- held's
                        too. At a terminal it only shows. A
                        connection held at an alert is not seen: Little
-                       Snitch keeps no row of it -- held sees it
+                       Snitch keeps no row of it -- held sees it.
+                       When one deny refuses a lot (1000 times within 12
+                       hours, in at least 6 of them) the job files one task
+                       for a person, by WATCH_TASK_ADD, with two answers
+                       ready to run: allow go <ID> (let it through) or keep
+                       <ID> (meant). The run after either closes it, by
+                       WATCH_TASK_DONE
   held                 each connection Little Snitch holds at an alert, as
                        it happens, with its connections (lsof): Little Snitch
                        Agent shows the alert's panel and usually looks the
@@ -2966,10 +3183,12 @@ EXAMPLES
   {SCRIPT_NAME} log aria2c --since 1d --denied
   {SCRIPT_NAME} watch
   {SCRIPT_NAME} --install go
+  {SCRIPT_NAME} allow go 3f9a1c
+  {SCRIPT_NAME} keep 3f9a1c
   {SCRIPT_NAME} cleanup go
   {SCRIPT_NAME} upgrade go"""
 
-COMMANDS: Final = ("list", "allow", "deny", "remove", "cleanup", "upgrade", "log", "watch", "held", "diag", "help")
+COMMANDS: Final = ("list", "allow", "deny", "remove", "keep", "cleanup", "upgrade", "log", "watch", "held", "diag", "help")
 
 
 @dataclass
@@ -3064,6 +3283,8 @@ def run(argv: Sequence[str]) -> int:
         return cmd_add(s, c.command, c.args)
     if c.command == "remove":
         return cmd_remove(s, c.args)
+    if c.command == "keep":
+        return cmd_keep(s, c.args)
     if c.command == "cleanup":
         return cmd_cleanup(s, c.args)
     if c.command == "upgrade":
@@ -3086,7 +3307,7 @@ COMPLETION: Final = f"""#compdef {SCRIPT_NAME}
 _{SCRIPT_NAME.replace('-', '_')}() {{
   local -a cmds
   cmds=(list:'one line per rule' allow:'add an allow rule' deny:'add a deny rule'
-        remove:'remove rules by ID' cleanup:'remove the outdated rules'
+        remove:'remove rules by ID' keep:'mark denies as meant, by ID' cleanup:'remove the outdated rules'
         upgrade:'the rules a newer Homebrew version lacks'
         log:'the traffic Little Snitch counted' watch:'what Little Snitch denied, unasked'
         held:'what Little Snitch holds at an alert' diag:'roundtrip, events')
@@ -4025,7 +4246,7 @@ def t_backups_are_pruned(t: T) -> None:
     t.passed_roundtrip()
     state = t.dir / "state"
     old = [state / f"2026-10-{d:02d}_120000.json" for d in range(1, 6)]
-    others = [state / "kept", state / WATCH_SEEN, state / "notes.json", state / "2026-10-01.json"]
+    others = [state / KEPT, state / WATCH_SEEN, state / WATCH_REFUSED, state / WATCH_ASKED, state / "notes.json", state / "2026-10-01.json"]
     for f in old + others:
         f.write_text("x")
     t.extra = 'BACKUP_KEEP="3"\n'
@@ -4248,6 +4469,225 @@ def t_watch_sends_new_denies(t: T) -> None:
                 f"an unreadable Little Snitch: {posts()} {errs}")
     finally:
         _attended = old
+
+
+NSURL: Final = "/usr/libexec/nsurlsessiond"
+
+
+def busy_setup(t: T) -> str:
+    """A deny of nsurlsessiond in the model, and stand-ins for the commands
+    of WATCH_SEND, WATCH_TASK_ADD and WATCH_TASK_DONE that log what they get;
+    gives the deny's ID."""
+    t.passed_roundtrip()
+    (t.dir / "send").write_text('#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$(dirname "$0")/posts.log"\n')
+    (t.dir / "tasks").write_text(
+        '#!/bin/sh\nd=$(dirname "$0")\nverb=$1\nshift\n'
+        '[ -e "$d/tasks-busy" ] && { echo "not now" >&2; exit 1; }\n'
+        'case "$verb" in\n'
+        'add) [ "$1|$#" = "--done-when|3" ] || exit 2\n'
+        '     printf \'%s\\n===\\n\' "$3" >> "$d/added.log"\n'
+        '     [ -e "$d/no-stamp" ] && { echo " >>> filed"; exit 0; }\n'
+        '     echo " >>> filed, waits on you [2026-12-27_0300.0$(grep -c === "$d/added.log")]" ;;\n'
+        'done) [ "$1|$#" = "--showed|3" ] || exit 2\n'
+        '     printf \'%s|%s\\n\' "$3" "$2" >> "$d/closed.log"\n'
+        '     [ -e "$d/done-rc" ] && exit "$(cat "$d/done-rc")"\n'
+        '     exit 0 ;;\n'
+        'esac\n')
+    for name in ("send", "tasks"):
+        (t.dir / name).chmod(0o755)
+    t.extra = (f'WATCH_SEND="{t.dir}/send"\nWATCH_TASK_ADD="{t.dir}/tasks add"\n'
+               f'WATCH_TASK_DONE="{t.dir}/tasks done"\n')
+    t.signed(NSURL, "com.apple.nsurlsessiond", "platform")
+    deny: Rule = {"action": "deny", "process": "identifier.APPLE/com.apple.nsurlsessiond", "remote-domains": "example.org",
+                  "ports": "443", "protocol": "tcp", "uid": t.uid, "modificationDate": "2026-12-01T10:00:00Z"}
+    t.model(t.rules() + [deny])
+    return rule_id(deny)
+
+
+def busy_watch(t: T, refused: Dict[int, int], attended: bool = False) -> str:
+    """One run of the job (ATTENDED: of a person at a terminal) that reads REFUSED -- hours ago -> refusals of
+    nsurlsessiond in that hour -- as all the traffic since its last run; gives
+    its stderr."""
+    global _attended
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rows = [f"{now - datetime.timedelta(hours=h):%Y-%m-%dT%H:%M:%SZ},out,{t.uid},192.0.2.7,storage.example.org,6,443,1,{n},"
+            f'0,0,"{NSURL}",' for h, n in refused.items()]
+    (t.dir / "traffic.csv").write_text("\n".join([TRAFFIC.splitlines()[0], *rows]) + "\n", encoding="utf-8")
+    write_state(t.dir / "state" / WATCH_LAST, [str(time.time() - 13 * 3600)])
+    old = _attended
+    _attended = lambda: attended
+    try:
+        rc, _, errs = t.run(["watch"])
+    finally:
+        _attended = old
+    t.check(rc == 0, f"watch: rc {rc} {errs}")
+    return errs
+
+
+def logged(t: T, name: str) -> List[str]:
+    """What a stand-in of busy_setup logged: the tasks filed (added.log), or lines."""
+    f = t.dir / name
+    said = f.read_text(encoding="utf-8") if f.exists() else ""
+    return [x.strip() for x in said.split("===\n") if x.strip()] if name == "added.log" else said.splitlines()
+
+
+# the real case, 2026-12-26: one deny rule refused nsurlsessiond 6332 times in 12 hours, and nobody was told
+BUSY_NIGHT: Final = {**{h: 600 for h in range(1, 11)}, 0: 332}
+
+
+def t_busy_deny_asks_once(t: T) -> None:
+    """watch, as the job: the deny of 2026-12-26 is asked about by one task
+    holding both answers ready to run, whatever the next runs see; 'keep'
+    closes it, and neither more refusals nor Little Snitch's rewriting of the
+    rule brings another."""
+    deny = busy_setup(t)
+    busy_watch(t, {h: n for h, n in BUSY_NIGHT.items() if h > 5})
+    t.check(logged(t, "added.log") == [], f"3000 refusals in 5 hours: one burst, not asked about: {logged(t, 'added.log')}")
+    errs = busy_watch(t, {h: n for h, n in BUSY_NIGHT.items() if h <= 5})
+    tasks = logged(t, "added.log")
+    t.check(len(tasks) == 1, f"the runs' refusals summed, one task: {tasks} {errs}")
+    task = tasks[0].splitlines() if tasks else [""]
+    t.check("nsurlsessiond may reach example.org" in task[0] and "refused it 6332 times in the last 12 hours" in task[0],
+            f"its first line says what: {task[0]}")
+    t.check(f"- let it through: {SCRIPT_NAME} allow go {deny}" in task and f"- meant: {SCRIPT_NAME} keep {deny}" in task,
+            f"both answers ready to run: {task}")
+    t.check(logged(t, "posts.log") == [], f"a deny asked for it: no line sent: {logged(t, 'posts.log')}")
+    busy_watch(t, BUSY_NIGHT)
+    rules = t.rules()
+    rules[-1].update({"modificationDate": "2026-12-27T01:00:00Z", "approved": True, "useCount": 9})
+    t.model(rules)
+    busy_watch(t, BUSY_NIGHT)
+    t.check(len(logged(t, "added.log")) == 1 and logged(t, "closed.log") == [],
+            f"open: no second one, also once Little Snitch rewrote the rule: {logged(t, 'added.log')}")
+    rc, _, errs = t.run(["keep", deny])
+    t.check(rc == 0 and read_kept_ids(t) == [deny] and t.rules() == rules, f"keep: a line in {KEPT}, no rule changed: {errs}")
+    busy_watch(t, {})
+    closed = logged(t, "closed.log")
+    t.check(len(closed) == 1 and closed[0].startswith("2026-12-27_0300.01|") and "kept, as meant" in closed[0],
+            f"its task closed, by its stamp: {closed}")
+    rules[-1]["modificationDate"] = "2026-12-27T02:00:00Z"
+    t.model(rules)
+    busy_watch(t, BUSY_NIGHT)
+    busy_watch(t, BUSY_NIGHT)
+    t.check(len(logged(t, "added.log")) == 1 and len(logged(t, "closed.log")) == 1, "meant: never asked about again")
+    rc, out, errs = t.run(["cleanup"])
+    t.check("blocks?" not in out + errs, f"nor by cleanup: {out} {errs}")
+
+
+def read_kept_ids(t: T) -> List[str]:
+    return (t.dir / "state" / KEPT).read_text(encoding="utf-8").split() if (t.dir / "state" / KEPT).exists() else []
+
+
+def t_busy_deny_let_through(t: T) -> None:
+    """watch, as the job: 'allow go <ID>' of the task turns the deny into the
+    same rule as an allow, and the next run closes the task."""
+    deny = busy_setup(t)
+    busy_watch(t, BUSY_NIGHT)
+    before = t.rules()
+    rc, out, errs = t.run(["allow", deny])
+    t.check(rc == 0 and t.rules() == before, f"without go: only shown: {out} {errs}")
+    rc, _, errs = t.run(["allow", "go", deny])
+    same = [r for r in t.rules() if r.get("process") == "identifier.APPLE/com.apple.nsurlsessiond"]
+    t.check(rc == 0 and len(same) == 1 and same[0].get("action") == "allow" and same[0].get("remote-domains") == "example.org"
+            and same[0].get("ports") == "443" and same[0].get("uid") == t.uid, f"the deny is the allow now: {same} {errs}")
+    busy_watch(t, {})
+    closed = logged(t, "closed.log")
+    t.check(len(closed) == 1 and "no longer there" in closed[0], f"its task closed: {closed}")
+    busy_watch(t, {})
+    t.check(len(logged(t, "added.log")) == 1 and len(logged(t, "closed.log")) == 1, "nothing more, filed or closed")
+
+
+def t_busy_deny_threshold(t: T) -> None:
+    """watch, as the job: 999 refusals in 12 hours file nothing, nor does
+    what is older than 12 hours; one that two denies cover counts once, for
+    the one Little Snitch prefers. At a terminal, or with no command in the
+    config, nothing is counted."""
+    deny = busy_setup(t)
+    busy_watch(t, {**{h: 100 for h in range(9)}, 9: 99, 12: 5000})
+    t.check(logged(t, "added.log") == [], f"999 within the 12 hours: {logged(t, 'added.log')}")
+    busy_watch(t, BUSY_NIGHT, attended=True)
+    t.check(logged(t, "added.log") == [], "at a terminal: nothing filed")
+    wider: Rule = {"action": "deny", "process": "identifier.APPLE/com.apple.nsurlsessiond", "remote": "any"}
+    t.model(t.rules() + [wider])
+    (t.dir / "state" / WATCH_REFUSED).unlink()
+    busy_watch(t, BUSY_NIGHT)
+    counted = [x.split("\t") for x in read_state(t.dir / "state" / WATCH_REFUSED)]
+    t.check({i for i, _, _ in counted} == {deny} and sum(int(n) for _, _, n in counted) == 6332,
+            f"two denies cover it: counted once, for the narrower: {counted}")
+    narrow = t.rules()[-2]
+    t.check(rule_id(refusing([wider, narrow])) == rule_id(refusing([narrow, wider])) == deny, "whatever their order")
+    t.extra = f'WATCH_SEND="{t.dir}/send"\n'
+    (t.dir / "state" / WATCH_REFUSED).unlink()
+    (t.dir / "state" / WATCH_ASKED).unlink()
+    busy_watch(t, BUSY_NIGHT)
+    t.check(len(logged(t, "added.log")) == 1 and not (t.dir / "state" / WATCH_REFUSED).exists(), "no command: nothing counted")
+    t.extra += f'WATCH_TASK_ADD="{t.dir}/tasks add"\n'
+    rc, _, errs = t.run(["list"])
+    t.check(rc != 0 and "00083" in errs, f"a task filed that nothing would close: {errs}")
+
+
+def t_busy_deny_failing_commands(t: T) -> None:
+    """watch, as the job: a task that could not be filed or closed is tried
+    again by the next run; one filed without a stamp is not filed again; one
+    a person closed before (exit 3) is forgotten."""
+    deny = busy_setup(t)
+    asked = t.dir / "state" / WATCH_ASKED
+    (t.dir / "tasks-busy").write_text("")
+    errs = busy_watch(t, BUSY_NIGHT)
+    t.check("not filed, tried again at the next run: [rc 1] not now" in errs and not read_state(asked), f"said: {errs}")
+    (t.dir / "tasks-busy").unlink()
+    busy_watch(t, {})
+    t.check(len(logged(t, "added.log")) == 1 and len(read_state(asked)) == 1, f"filed by the next run: {read_state(asked)}")
+    t.run(["keep", deny])
+    (t.dir / "done-rc").write_text("1")
+    errs = busy_watch(t, {})
+    t.check("not closed, tried again at the next run" in errs and len(read_state(asked)) == 1, f"held: {errs}")
+    (t.dir / "done-rc").write_text("3")
+    busy_watch(t, {})
+    t.check(not read_state(asked) and len(logged(t, "closed.log")) == 2, f"closed already: forgotten: {read_state(asked)}")
+    (t.dir / "state" / KEPT).unlink()
+    (t.dir / "no-stamp").write_text("")
+    busy_watch(t, BUSY_NIGHT)
+    busy_watch(t, BUSY_NIGHT)
+    t.check(len(logged(t, "added.log")) == 2 and read_state(asked) == [f"{deny}\t"],
+            f"no stamp: filed once all the same: {read_state(asked)}")
+    t.run(["keep", deny])
+    errs = busy_watch(t, {})
+    t.check("close its task by hand" in errs and not read_state(asked), f"and said when it is over: {errs}")
+
+
+def t_allow_a_deny_by_id(t: T) -> None:
+    """allow go <ID>: whatever the deny names -- a domain, a host, addresses,
+    the local network, any server, a direction, a parent, a Priority -- the
+    allow names the same, and the deny is gone; keep and allow <ID> refuse
+    a rule that is no deny."""
+    t.passed_roundtrip()
+    base = t.rules()
+    nsurl = "identifier.APPLE/com.apple.nsurlsessiond"
+    t.signed(NSURL, "com.apple.nsurlsessiond", "platform")
+    shapes: List[Rule] = [
+        {"process": nsurl, "remote-domains": "example.org"},
+        {"process": nsurl, "remote-hosts": "storage.example.org", "ports": "443", "protocol": "tcp"},
+        {"process": nsurl, "remote-addresses": "192.0.2.0/24", "uid": t.uid},
+        {"process": nsurl, "remote": "local-net"},
+        {"process": nsurl, "remote": "any", "priority": True},
+        {"process": nsurl, "remote": "any", "direction": "incoming"},
+        {"process": "identifier.APPLE/com.apple.curl", "via": nsurl, "remote": "any"},
+    ]
+    for shape in shapes:
+        deny: Rule = {"action": "deny", **shape}
+        t.model(base + [deny])
+        rc, _, errs = t.run(["allow", "go", rule_id(deny)])
+        made = [r for r in t.rules() if rule_key(r) not in map(rule_key, base)]
+        t.check(rc == 0 and len(made) == 1 and made[0].get("action") == "allow"
+                and {k: made[0].get(k) for k in shape} == shape, f"{shape}: {made} {errs}")
+    t.model(base)
+    allow = rule_id(base[0])
+    for argv, code in ((["allow", "go", allow], "00082"), (["keep", allow], "00084"), (["keep"], "00036"),
+                       (["keep", "xyz"], "00037"), (["keep", "000000"], "00038")):
+        rc, _, errs = t.run(argv)
+        t.check(rc != 0 and code in errs, f"{argv}: {errs}")
+    t.check(t.rules() == base and read_kept_ids(t) == [], "refused: nothing changed")
 
 
 def t_watch_removed_deny(t: T) -> None:
@@ -5592,7 +6032,7 @@ def t_run_list(t: T) -> None:
 
 TESTS: Final[List[Callable[[T], None]]] = [
     t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_allow_keep_denies, t_added_names_the_id, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
-    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_held_grace_drops_dismissed, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
+    t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_busy_deny_asks_once, t_busy_deny_let_through, t_busy_deny_threshold, t_busy_deny_failing_commands, t_allow_a_deny_by_id, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_held_grace_drops_dismissed, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,
     t_run_list,
