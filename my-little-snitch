@@ -784,13 +784,23 @@ def moved_rules(before: List[Rule], again: List[Rule]) -> List[str]:
     return [f"new {k}" for k in now if k not in was] + [f"gone {k}" for k in was if k not in now]
 
 
+@dataclass(frozen=True)
+class Changed:
+    """What a change left: the backup of the rules before it, and the rules
+    as Little Snitch stored them, read back -- it may rewrite one (it sorts
+    an address list), so only these carry the IDs `list` shows."""
+
+    backup: Path
+    rules: List[Rule]
+
+
 def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect: Callable[[List[Rule]], List[str]],
-                 roundtrip: bool = False, unpin: Sequence[Pin] = ()) -> Path:
+                 roundtrip: bool = False, unpin: Sequence[Pin] = ()) -> Changed:
     """Export (the backup), change a copy -- its rules, and the pins UNPIN
     dropped -- export again and refuse if a rule moved meanwhile, restore,
     export and check the change is all that changed. NOT atomic: a rule
     Little Snitch makes during the restore call itself is lost -- the
-    backup is the remedy. Returns the backup."""
+    backup is the remedy."""
     prepare_dir(s)
     if not roundtrip and not (s.backup_dir / ROUNDTRIP_OK).is_file():
         err("00027", f"no change before '{SCRIPT_NAME} diag roundtrip go' has passed on this machine: "
@@ -832,7 +842,7 @@ def change_model(s: Settings, change: Callable[[List[Rule]], List[Rule]], expect
                 with contextlib.suppress(OSError):
                     p.unlink()
         prune_backups(s)
-    return backup
+    return Changed(backup, now)
 
 
 _BACKUP_NAME: Final = "????-??-??_??????*.json"    # change_model's backups, oldest first by name (an
@@ -1236,6 +1246,7 @@ class RuleArgs:
     protocol: Protocol = "tcp"
     owner: Optional[str] = None
     via: Optional[str] = None
+    keep_denies: bool = False
 
 
 def parse_rule_args(verb: str, args: Sequence[str]) -> RuleArgs:
@@ -1262,6 +1273,8 @@ def parse_rule_args(verb: str, args: Sequence[str]) -> RuleArgs:
             kind_flags.append(x)
         elif x == "--incoming":
             a.incoming = True
+        elif x == "--keep-denies" and verb == "allow":      # a deny removes nothing: no such option there
+            a.keep_denies = True
         elif x in PROTOCOL_FLAGS:
             protocols.append(PROTOCOL_FLAGS[x])
         elif x.startswith("-"):
@@ -1422,7 +1435,7 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
         for d, why in so.beating:
             if rule_key(d) not in gone:
                 gone[rule_key(d)] = d
-                OUT.msg(f" >>> {'removing' if a.go else 'would remove'} {rule_id(d)}: {rule_cols(d)}")
+                OUT.msg(f" >>> {'removing' if a.go and not a.keep_denies else 'would remove'} {rule_id(d)}: {rule_cols(d)}")
                 OUT.msg(f"    > it wins over this allow: {why}")
         for d, part, why in so.blocking:
             OUT.msg(f" >>> deny {rule_id(d)} is left: it blocks {part}, part of this allow")
@@ -1432,6 +1445,9 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
             OUT.det(f"    > deny {rule_id(d)} is left: {show_process(d)}, {show_remote(d)} -- this allow wins ({why})")
     if not add and not gone:
         return 0
+    if a.keep_denies and gone:
+        err("00081", "allow --keep-denies: refused, nothing written -- it would remove deny "
+                     + ", ".join(rule_id(d) for d in gone.values()))
     say_temporaries(rules)
     if not a.go:
         for w, note in add:
@@ -1440,16 +1456,17 @@ def cmd_add(s: Settings, action: str, args: Sequence[str]) -> int:
         return 0
     new = [w for w, _ in add]
     want = [x for x in rules if rule_key(x) not in gone] + new
-    backup = change_model(s, lambda now: [x for x in now if rule_key(x) not in gone] + new, expect_rules(want))
+    done = change_model(s, lambda now: [x for x in now if rule_key(x) not in gone] + new, expect_rules(want))
+    stored = {rule_meaning(x): x for x in done.rules}
     count = f"  [rules {len(rules)} -> {len(want)}]"
     for k, (w, note) in enumerate(add, 1):
-        OUT.msg(f" >>> added: {rule_cols(w)}" + (f"   ({note})" if note else "") + (count if k == len(add) else ""))
+        OUT.msg(f" >>> added: {rule_line(stored[rule_meaning(w)])}" + (f"   ({note})" if note else "") + (count if k == len(add) else ""))
     if gone:
-        OUT.msg(f"    > removed {len(gone)} deny(s); all of it is in {backup}" + ("" if add else count))
+        OUT.msg(f"    > removed {len(gone)} deny(s); all of it is in {done.backup}" + ("" if add else count))
     OUT.msg(f"    > stored and read back -- proven only by a connection it lets through: "
             f"{SCRIPT_NAME} log {shlex.quote(a.via or (a.remote if a.process == 'any' else a.process))}")
     if not gone:
-        OUT.det(f"    > the rules before: {backup}")
+        OUT.det(f"    > the rules before: {done.backup}")
     return 0
 
 
@@ -1562,7 +1579,7 @@ def cmd_cleanup(s: Settings, args: Sequence[str]) -> int:
     if not gone:
         return 0
     keep = [r for r in rules if rule_key(r) not in gone]
-    backup = change_model(s, lambda now: [r for r in now if rule_key(r) not in gone], expect_rules(keep))
+    backup = change_model(s, lambda now: [r for r in now if rule_key(r) not in gone], expect_rules(keep)).backup
     OUT.msg(f" >>> removed {len(gone)} rule(s)  [rules {len(rules)} -> {len(keep)}]")
     OUT.det(f"    > the rules before: {backup}")
     return 0
@@ -1707,7 +1724,7 @@ def cmd_upgrade(s: Settings, args: Sequence[str]) -> int:
         return 0
     want = rules + add
     backup = change_model(s, lambda current: current + add, expect_rules(want),
-                          unpin=tuple(p for p, _ in pins.stale))
+                          unpin=tuple(p for p, _ in pins.stale)).backup
     OUT.msg(f" >>> added {len(add)} rule(s)  [rules {len(rules)} -> {len(want)}]; "
             f"dropped {len(pins.stale)} stale pin(s): Little Snitch pins the file there at its next run")
     OUT.msg(f"    > stored and read back -- proven only by a connection each lets through: {SCRIPT_NAME} log <PROGRAM>")
@@ -1857,7 +1874,7 @@ def cmd_diag(s: Settings, args: Sequence[str]) -> int:
             OUT.msg(f" >>> would export the {len(rules)} rules, restore them unchanged and compare -- "
                     f"'{SCRIPT_NAME} diag roundtrip go' does it")
             return 0
-        backup = change_model(s, lambda now: now, expect_rules(rules), roundtrip=True)
+        backup = change_model(s, lambda now: now, expect_rules(rules), roundtrip=True).backup
         (s.backup_dir / ROUNDTRIP_OK).write_text(
             f"passed {datetime.datetime.now():%Y-%m-%d %H:%M:%S}, {littlesnitch(s, '-v').strip()}, "
             f"{len(rules)} rules, backup {backup}\n", encoding="utf-8")
@@ -2789,10 +2806,11 @@ RULES
                        installed beside the one just before it (python@3.16,
                        rules for 3.15 only), the allow go lines that carry
                        them over -- or upgrade, for all of them
-  allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>]
+  allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>] [--keep-denies]
   deny  [go] <PROCESS> <REMOTE> ...
-                       shows the rule it would add; with go, adds it (one
-                       already there is said, not doubled). allow also
+                       shows the rule it would add; with go, adds it and
+                       says its ID (one already there is said with its ID,
+                       not doubled). allow also
                        removes, in the same change, the denies Little Snitch
                        would prefer over it: one with Priority, or the same
                        rule as a deny; a deny for a part of its remote (a
@@ -2827,6 +2845,9 @@ RULES
                                   (curl, run by a script or by brew), found
                                   like PROCESS; a script PROCESS is then
                                   named as Little Snitch names one
+                         --keep-denies  allow only: refuse, with exit 1 and
+                                  the denies' IDs, a change that would remove
+                                  a deny
   remove [go] [<ID>..] shows the rules; with go, removes them. IDs as
                        arguments or one per line on stdin:
                          {SCRIPT_NAME} list python@3.10 | cut -f 1 | {SCRIPT_NAME} remove go
@@ -3082,7 +3103,8 @@ _{SCRIPT_NAME.replace('-', '_')}() {{
                   '(--host)--address[REMOTE is addresses: one, a pattern, a list]' \\
                   '--incoming[a connection to PROCESS]' '--udp[a udp rule]' '--icmp[an icmp rule: ping]' \\
                   '--owner[owner]:owner:(anyone system)' \\
-                  '--via[the program it connects through]:program:_command_names' ;;
+                  '--via[the program it connects through]:program:_command_names' \\
+                  '--keep-denies[allow only: refuse rather than remove a deny]' ;;
     remove|cleanup|upgrade|--install) _values argument go ;;
     log) _arguments '1:program:_command_names' '--since[since]:time:(30m 1h 6h 1d 7d)' '--denied[denied only]' ;;
     diag) _values check roundtrip events ;;
@@ -3509,6 +3531,76 @@ def t_allow_clears_beating_denies(t: T) -> None:
         _resolve = old
 
 
+def t_allow_keep_denies(t: T) -> None:
+    """The case that asked for the switch: a deny for nsurlsessiond to the
+    same server, port and owner. allow --keep-denies refuses, with go and
+    without, for a new allow and for one already there, and names the deny
+    in the ERROR line, which -Q shows too; not one restore runs. A
+    temporary deny that beats it is refused the same way. What the change
+    does not remove stops nothing: a deny it leaves, and the temporary
+    rules, which every restore ends -- the Mac it was asked for held two.
+    deny takes no such switch."""
+    t.passed_roundtrip()
+    nsurl = "/usr/libexec/nsurlsessiond"
+    t.signed(nsurl, "com.apple.nsurlsessiond", "platform")
+    mine: Rule = {"process": "identifier.APPLE/com.apple.nsurlsessiond", "remote-domains": "example.org",
+                  "ports": "443", "protocol": "tcp", "uid": t.uid}
+    deny: Rule = {"action": "deny", **mine}
+    other: Rule = {"action": "deny", "process": "path.opt/x", "remote-domains": "t.org"}
+    part: Rule = {"action": "deny", **{k: v for k, v in mine.items() if k != "remote-domains"},
+                  "remote-hosts": "dl.example.org"}
+    ask = [nsurl, "example.org", "--keep-denies"]
+
+    def refused(rules: List[Rule], costs: Rule, what: str) -> None:
+        t.model(rules)
+        before = t.rules()
+        for argv in (["allow", *ask], ["allow", "go", *ask], ["-Q", "allow", "go", *ask]):
+            rc, _, errs = t.run(argv)
+            t.check(rc == 1 and re.search(rf"^ERROR 00081 .*nothing written.* deny {rule_id(costs)}$", errs, re.M) is not None,
+                    f"{what}, {argv[:2]}: refused, the deny named: rc {rc} {errs}")
+            t.check("removing" not in errs and "added" not in errs, f"{what}: claims no change: {errs}")
+        t.check(t.rules() == before and not (t.dir / "restored").exists(), f"{what}: the rules are the same")
+    refused([other, deny], deny, "a deny that beats it")
+    refused([deny, {"action": "allow", **mine}], deny, "the allow already there")
+    brief: Rule = {**deny, "lifetime": "untilLogout"}
+    refused([other, brief], brief, "a temporary deny that beats it")
+
+    two: List[Rule] = [{**other, "lifetime": "untilLogout"},
+                       {"action": "allow", "process": "path.opt/y", "remote-domains": "t.org", "lifetime": "untilLogout"}]
+    t.model([dict(x) for x in two])
+    rc, _, errs = t.run(["allow", "go", *ask])
+    new = [rule_id(x) for x in t.rules() if x.get("process") == mine["process"]]
+    t.check(rc == 0 and len(new) == 1 and f" >>> added: {new[0]}\t" in errs
+            and "2 temporary rule(s) end with this change" in errs, f"two temporary rules stop nothing: rc {rc} {errs}")
+    t.model([other, part])
+    rc, _, errs = t.run(["allow", "go", *ask])
+    t.check(rc == 0 and " >>> added: " in errs and len(t.rules()) == 3 and f"deny {rule_id(part)} is left" in errs,
+            f"denies it leaves stop nothing: rc {rc} {errs}")
+    rc, _, errs = t.run(["deny", *ask])
+    t.check(rc == 1 and "ERROR 00033" in errs, f"deny has no --keep-denies: rc {rc} {errs}")
+
+
+def t_added_names_the_id(t: T) -> None:
+    """The ID after `added:` and `already there:` is the one `list` shows, so
+    `remove go <ID>` undoes the allow -- of a rule Little Snitch stores
+    otherwise than it was written too (it sorts an address list)."""
+    t.passed_roundtrip()
+    t.signed("/usr/libexec/nsurlsessiond", "com.apple.nsurlsessiond", "platform")
+    for ask in (["/usr/libexec/nsurlsessiond", "example.org", "--keep-denies"],
+                ["/usr/libexec/nsurlsessiond", "192.0.2.9, 192.0.2.1", "--address"],
+                ["aria2c", "example.org"]):
+        before = [rule_id(r) for r in t.rules()]
+        _, _, errs = t.run(["allow", "go", *ask])
+        said: List[str] = re.findall(r"^ >>> added: ([0-9a-f]{6})\t", errs, re.M)
+        _, out, _ = t.run(["list"])
+        new = [x for x in (line.split("\t")[0] for line in out.splitlines()) if x not in before]
+        t.check(said == new and len(new) == (2 if ask[0] == "aria2c" else 1), f"{ask}: said {said}, list {new}: {errs}")
+        _, _, errs = t.run(["allow", "go", *ask])
+        t.check(re.findall(r"^ >>> already there: ([0-9a-f]{6})\t", errs, re.M) == new, f"{ask}: already there: {errs}")
+        rc, _, errs = t.run(["remove", "go", *said])
+        t.check(rc == 0 and [rule_id(r) for r in t.rules()] == before, f"{ask}: remove go undoes it: {errs}")
+
+
 def t_unsigned_gets_terminal_twin(t: T) -> None:
     """An unsigned program's rule comes with its twin for any process via
     it -- what Little Snitch applies to '<terminal> via <program>' -- for a
@@ -3523,7 +3615,7 @@ def t_unsigned_gets_terminal_twin(t: T) -> None:
     t.check("process" not in twin and twin.get("via") == aria and twin.get("remote-domains") == "example.org"
             and twin.get("ports") == "443" and twin.get("uid") == t.uid and twin["action"] == "allow",
             f"its twin: any process via it, the rest the same: {twin}")
-    t.check("aria2c is not signed: run from a terminal" in errs and f"added: any via /{aria[5:]}  allow  example.org" in errs,
+    t.check("aria2c is not signed: run from a terminal" in errs and f"added: {rule_id(twin)}\tany via /{aria[5:]}  allow  example.org" in errs,
             f"said: {errs}")
     rc, _, errs = t.run(["allow", "go", "aria2c", "example.org"])
     t.check(rc == 0 and len(t.rules()) == 7 and errs.count("already there") == 2, f"a second run adds nothing: {errs}")
@@ -5491,7 +5583,7 @@ def t_run_list(t: T) -> None:
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
-    t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
+    t_list_verdicts, t_allow_shows_then_go, t_allow_clears_beating_denies, t_allow_keep_denies, t_added_names_the_id, t_unsigned_gets_terminal_twin, t_allow_incoming, t_apple_is_its_identity, t_signed_is_its_identity, t_allow_via, t_allow_owner_root, t_allow_udp, t_allow_icmp, t_allow_address, t_allow_address_order, t_allow_local_net, t_remote_one_kind, t_list_lagging_versions, t_upgrade_carries_rules, t_upgrade_drops_stale_pins, t_python_is_its_app, t_backups_are_pruned, t_roundtrip_gate, t_refuse_if_changed, t_settling_is_no_change, t_temporary_rules_end,
     t_verify_after_restore, t_cleanup_asks_about_blocking, t_watch_sends_new_denies, t_watch_removed_deny, t_watch_glob_matching_nothing, t_watch_deleted_program, t_watch_names_the_failing_step, t_watch_allow_covers, t_watch_unknown_program, t_job_failure_is_sent, t_test_send, t_send_timeout, t_install_watch, t_cpu_budget, t_held_sends_each_program_once, t_held_panel_without_pid, t_held_grace_drops_dismissed, t_remove_and_cleanup, t_log, t_log_by_name, t_log_rule_form, t_log_ignores_case, t_log_shows_parent, t_log_port_filter, t_refusals, t_lock, t_output_layers, t_create_config,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_cannot_tell_is_an_error, t_config_offer_names_only_searched_paths,
     t_errors_have_unique_codes, t_private_terms, t_ctrl_c, t_version, t_stubs_run_when_python_is_a_script,

@@ -19,7 +19,7 @@ my-little-snitch edits the exported model and restores it -- carefully, see
 ## Commands
 
     my-little-snitch list [<FILTER>]
-    my-little-snitch allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>]
+    my-little-snitch allow [go] <PROCESS> <REMOTE> [--incoming] [--port <N>|any] [--udp|--icmp] [--host|--address] [--owner <USER>|anyone|system] [--via <PROGRAM>] [--keep-denies]
     my-little-snitch deny  [go] <PROCESS> <REMOTE> ...
     my-little-snitch remove [go] [<ID>..]
     my-little-snitch cleanup [go]
@@ -109,7 +109,9 @@ no other rule) -- `any`, or `local-net`: one kind per rule, a mix is refused. `-
 defaults to 443 (tcp), `--owner` to `OWNER_DEFAULT`. `--udp` makes it a udp rule; it
 needs `--port` (dns is 53), since 443 is tcp's default. `--icmp` makes it an
 icmp rule (ping) and takes no `--port`. A rule that is already
-there is said, never doubled.
+there is said, never doubled. `added:` and `already there:` open with the
+rule's ID as `list` shows it, read back from Little Snitch: `remove go <ID>`
+undoes the allow.
 
 `--incoming` turns it round: connections TO PROCESS from REMOTE -- a server.
 It needs `--port`, since what a program listens on only the caller knows;
@@ -138,8 +140,8 @@ without its twin gets the twin, so a tool's `--install` run again adds what
 an older version left out:
 
     my-little-snitch allow go python3 imap.example.org --port 993
-     >>> added: any via /opt/homebrew/Cellar/python@3.15/*/.../Python  allow  imap.example.org  tcp/993  alice   (Python is not signed: run from a terminal, it is '<terminal> via Python' to Little Snitch, ...)
-     >>> added: /opt/homebrew/Cellar/python@3.15/*/.../Python  allow  imap.example.org  tcp/993  alice  [rules 812 -> 814]
+     >>> added: 7c02be  any via /opt/homebrew/Cellar/python@3.15/*/.../Python  allow  imap.example.org  tcp/993  alice   (Python is not signed: run from a terminal, it is '<terminal> via Python' to Little Snitch, ...)
+     >>> added: e41f90  /opt/homebrew/Cellar/python@3.15/*/.../Python  allow  imap.example.org  tcp/993  alice  [rules 812 -> 814]
 
 **allow clears the denies that beat it.** Little Snitch decides between two
 rules that match a connection in this order (its help, "Rule precedence"),
@@ -156,7 +158,7 @@ named with its ID and the step that decides:
     my-little-snitch allow go aria2c example.org
      >>> removing 1d8939: /opt/homebrew/Cellar/aria2/*/bin/aria2c  deny  example.org  tcp/443  alice
         > it wins over this allow: the same program, server, port and owner, and a deny beats an allow
-     >>> added: /opt/homebrew/Cellar/aria2/*/bin/aria2c  allow  example.org  tcp/443  alice  [rules 812 -> 812]
+     >>> added: 5ab3d7  /opt/homebrew/Cellar/aria2/*/bin/aria2c  allow  example.org  tcp/443  alice  [rules 812 -> 812]
         > removed 1 deny(s); all of it is in /var/db/root/my-little-snitch/2026-11-07_141502.json
 
 A deny for a part of the allow's remote -- a host of the allowed domain, or
@@ -164,6 +166,17 @@ an address the allowed host resolves to -- wins there, and may be meant: it
 is left, and said with the line that removes it. A deny the allow wins over
 (any process, a wider port range) is left; `-V` names it. `deny` never
 removes an allow. An allow already there still loses the denies that beat it.
+
+`--keep-denies` is for a caller that must not undo a block (a tool's
+`--install`): when the change would remove a deny, `allow` refuses it, with
+`go` or without. Nothing is written, the exit is 1, and the error names each
+such deny. The temporary rules end as with every change (below), and are no
+reason to refuse:
+
+    my-little-snitch allow go aria2c example.org --keep-denies
+     >>> would remove 1d8939: /opt/homebrew/Cellar/aria2/*/bin/aria2c  deny  example.org  tcp/443  alice
+        > it wins over this allow: the same program, server, port and owner, and a deny beats an allow
+    ERROR 00081 [1]: allow --keep-denies: refused, nothing written -- it would remove deny 1d8939
 
 **remove** -- by ID, as arguments or one per line on stdin:
 
