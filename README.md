@@ -537,6 +537,18 @@ without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
 
+### 2026-12-29 04:47  #FROM:`log show --info`, `littlesnitch export-model`, and `my-little-snitch -V log` (1.18, look step 91df86 @b7c6ed6181)
+
+- After a `HELD ? (no pid logged)` alert at `18:00:12` on 2026-12-27,
+  the retained Agent log had no PID lookup or dismissal marker. The nearby
+  `New connection … secondary` line came from SkyLight and carried no
+  network process or endpoint. The export held zero rules created or
+  modified from 17:59 through the look. The alert's program and outcome
+  remain unknown.
+- The traffic log separately recorded two outbound `nc` denials with a
+  Python parent on `tcp/22` at `18:03:10` and `18:03:40`. Neither record
+  identifies the connection held at `18:00:12`.
+
 ### 2026-12-26 10:02  #FROM:`littlesnitch log-traffic` (12 h), `my-little-snitch list codex`, `log show --info` and Codex's `config.toml` on one Mac (look step ed0794)
 
 - `HELD codex ... out tcp 185.199.110.153:443 (x2), 127.0.0.1:<port>`: a
