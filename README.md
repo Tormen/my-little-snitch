@@ -537,6 +537,26 @@ without naming it (my-rollout's README, "A tool adopts the commit gate").
 
 ## Learned
 
+### 2026-12-30 00:34  #FROM:`log show --info`, `log show --debug`, `littlesnitch export-model`, and `my-little-snitch -V log` on one Mac (1.18, look step 821790 @fad5079af1)
+
+- Fifteen consecutive interactive connection alerts for a newly launched GUI
+  app (`00:27:46..00:33:46`, 15 `origin=alert` rules created) each logged
+  `E  ... Warning: -[NSWindow makeKeyWindow] called on
+  <Little_Snitch_Agent.LSAEventForwardingPanel: ...> windowNumber=14d` with
+  zero `"pid"=` lookups (even in `log show --debug --info` 6 minutes later,
+  `00:27:58..00:28:12`). Only the alert after an idle gap (`00:32:26.700`)
+  also logged `I  ... Window <LSAConnectionAlertPanel ...> ordered front`;
+  chained alerts advancing from the previous click logged
+  `LSAEventForwardingPanel` alone ~350–410 ms after
+  `agent connection cancelled`.
+- Twelve alerts answered in 2–6 s were dropped within `ALERT_GRACE` (30 s);
+  three answered in 38.7 s (`00:28:02` -> `00:28:41`), 92.8 s (`00:28:46` ->
+  `00:30:19`), and 48.1 s (`00:32:26` -> `00:33:15`) crossed `ALERT_GRACE`
+  and fired `HELD ? (no pid logged)`.
+- `log show --info` retains `E`/`I`/`A` lines only briefly: running 6 minutes
+  after the alert captured 1719 lines, whereas running 8 hours later in look
+  step `91df86` returned only 3 `Df` lines.
+
 ### 2026-12-29 04:47  #FROM:`log show --info`, `littlesnitch export-model`, and `my-little-snitch -V log` (1.18, look step 91df86 @b7c6ed6181)
 
 - After a `HELD ? (no pid logged)` alert at `18:00:12` on 2026-12-27,
